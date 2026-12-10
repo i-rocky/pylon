@@ -31,6 +31,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 # targets; cargo fails to parse the manifest if either is absent, so both must
 # be present before any `cargo build` runs — including the dependency-cache one.
 COPY load ./load
+COPY xtask ./xtask
 COPY benches ./benches
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && \
     cargo build --release --locked && \

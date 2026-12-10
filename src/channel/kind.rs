@@ -1,10 +1,3 @@
-//! Channel-name classification. Two orthogonal dimensions: the auth kind
-//! (public / private / presence / private-encrypted) and whether it is a cache
-//! channel (any auth kind plus a `cache-` segment after the auth prefix).
-
-/// Reserved channel namespace for Pusher server-to-user messaging:
-/// `#server-to-user-<user_id>`. Delivery is routed to the user's connections
-/// via the user registry, never the channel registry.
 pub const SERVER_TO_USER_PREFIX: &str = "#server-to-user-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,12 +41,6 @@ impl ChannelInfo {
     }
 }
 
-/// Returns `true` if `name` is a valid channel name under Pusher's rules:
-/// - length ≤ `max_len`
-/// - every character is in `[A-Za-z0-9_\-=@,.;]`
-///
-/// The `#` prefix used by server-to-user channels is handled before this
-/// function is called and must NOT be stripped here.
 pub fn validate_channel_name(name: &str, max_len: usize) -> bool {
     if name.is_empty() || name.len() > max_len {
         return false;

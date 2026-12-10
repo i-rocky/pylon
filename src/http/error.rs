@@ -1,9 +1,3 @@
-//! REST error type that renders as an HTTP status + JSON body, matching
-//! Pusher's HTTP error responses (`{"error": ..., "status": ...}`), which the
-//! official server SDKs parse (or pass through verbatim — see
-//! pusher-http-node `lib/requests.js`, which reads the body as text and
-//! attaches it to `RequestError`).
-
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 
@@ -14,10 +8,6 @@ pub struct RestError {
     pub rate: Option<crate::http::rest::ratelimit::RateHeaders>,
 }
 
-/// Build the Pusher-style JSON error body: `{"error": "<message>", "status": <code>}`.
-///
-/// Shared by [`RestError`]'s rendering and (from phase 2) the 403 body, so every
-/// REST error carries the same shape. `message` is JSON-escaped by `serde_json`.
 pub fn error_body(message: &str, status: u16) -> String {
     serde_json::json!({ "error": message, "status": status }).to_string()
 }
@@ -30,10 +20,6 @@ impl RestError {
             rate: None,
         }
     }
-    /// R10: a matched path with an unsupported method. Rendered by the
-    /// router-wide `method_not_allowed_fallback` (src/server/router.rs), so a
-    /// 405 carries the same JSON shape as every other REST error. Pusher's
-    /// docs say nothing about wrong-method bodies — the wording is ours.
     pub fn method_not_allowed(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::METHOD_NOT_ALLOWED,
@@ -55,8 +41,6 @@ impl RestError {
             rate: None,
         }
     }
-    /// R1: Pusher's HTTP API documents **403 Forbidden** for a disabled app —
-    /// distinct from the 401 an unknown app / bad signature gets.
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
@@ -71,9 +55,6 @@ impl RestError {
             rate: None,
         }
     }
-    /// SP10 admission control: the publish pipeline is saturated, so reject the
-    /// publish instead of broadcasting (fail-fast). Renders 503 + a `Retry-After`
-    /// header so a well-behaved publisher backs off rather than retrying instantly.
     pub fn service_unavailable(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -82,9 +63,6 @@ impl RestError {
         }
     }
 
-    /// Wrap an axum extractor rejection (e.g. `BytesRejection` when the request
-    /// body limit fires) so it renders our JSON body while keeping axum's status
-    /// code (413 for the length limit, 400 for other buffering failures).
     pub fn from_rejection(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
@@ -109,13 +87,10 @@ impl IntoResponse for RestError {
     fn into_response(self) -> Response {
         let body = error_body(&self.message, self.status.as_u16());
         let mut headers = HeaderMap::new();
-        // `HeaderMap` parts `extend` (replace) the String body's implicit
-        // text/plain content-type, so the JSON type wins.
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        // A 503 (overload) carries `Retry-After: 1` so publishers back off.
         if self.status == StatusCode::SERVICE_UNAVAILABLE {
             headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         }

@@ -58,7 +58,7 @@ cp deploy/systemd/99-pylon.sysctl.conf /etc/sysctl.d/
 sysctl --system
 ```
 
-The sysctl drop-in mirrors `scripts/tune.sh` and sets TCP buffer sizes,
+The sysctl drop-in mirrors `cargo xtask tune` and sets TCP buffer sizes,
 `somaxconn`, `fs.file-max`, `fs.nr_open`, and `tcp_migrate_req` for millions
 of idle WebSocket connections.
 
@@ -454,15 +454,13 @@ deploy/
 │   └── pylon/
 │       ├── Chart.yaml
 │       ├── values.yaml
-│       ├── templates/
-│       │   ├── _helpers.tpl
-│       │   ├── secret.yaml          apps.json + redisUrl Secret
-│       │   ├── deployment.yaml      Deployment with probes + grace period
-│       │   ├── service.yaml
-│       │   ├── hpa.yaml             HorizontalPodAutoscaler (gated by values)
-│       │   └── pdb.yaml             PodDisruptionBudget (rendered when more than one pod can exist)
-│       └── tests/
-│           └── render.sh            Chart render test (helm lint + render cells), run by CI
+│       └── templates/
+│           ├── _helpers.tpl
+│           ├── secret.yaml          apps.json + redisUrl Secret
+│           ├── deployment.yaml      Deployment with probes + grace period
+│           ├── service.yaml
+│           ├── hpa.yaml             HorizontalPodAutoscaler (gated by values)
+│           └── pdb.yaml             PodDisruptionBudget (rendered when more than one pod can exist)
 └── tls/
     ├── Caddyfile.example            Caddy v2 auto-HTTPS reverse proxy
     └── nginx.conf.example           nginx TLS termination with WS proxy

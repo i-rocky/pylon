@@ -1,7 +1,3 @@
-//! Verify Pusher REST API signed requests. The signature is
-//! `HMAC_SHA256(secret, "<METHOD>\n<path>\n<sorted-query>")`, where the query is
-//! every param except `auth_signature`, keys lowercased and sorted, joined `k=v&…`.
-
 use crate::auth::signature::{constant_time_eq, hmac_sha256_hex, md5_hex};
 use std::collections::{BTreeMap, HashMap};
 
@@ -30,17 +26,6 @@ pub enum RestAuthError {
 pub const GENERIC_AUTH_FAILURE: &str = "invalid authentication";
 
 impl RestAuthError {
-    /// Map a verify failure to the 401 body message, distinguishing causes the
-    /// way the hosted API does (its troubleshooting docs quote `Timestamp
-    /// expired: Given timestamp … not within 600s of server time` and
-    /// `Invalid signature: Expected HMAC SHA256 hex digest` as real response
-    /// wording; the REST reference only promises "Authentication error:
-    /// response body will contain an explanation").
-    ///
-    /// `KeyMismatch` deliberately returns [`GENERIC_AUTH_FAILURE`]: a specific
-    /// message there would turn key-probing into a key↔app binding oracle.
-    /// [`Expired`] is the one message that needs the configured window (the
-    /// hosted default is 600s), so it takes `window_secs`.
     pub fn message(&self, window_secs: u64) -> String {
         match self {
             RestAuthError::MissingParam => "Missing auth parameters".into(),
@@ -62,8 +47,6 @@ impl RestAuthError {
     }
 }
 
-/// The exact string that is HMAC-signed. `params` must already exclude
-/// `auth_signature`; a `BTreeMap` guarantees the keys are sorted.
 pub fn signing_string(method: &str, path: &str, params: &BTreeMap<String, String>) -> String {
     let query = params
         .iter()
@@ -73,8 +56,6 @@ pub fn signing_string(method: &str, path: &str, params: &BTreeMap<String, String
     format!("{}\n{}\n{}", method.to_uppercase(), path, query)
 }
 
-/// Verify a signed request. `params` is the full decoded query map; `now` is the
-/// current unix time (secs); `window` is the allowed clock skew (secs).
 #[allow(clippy::too_many_arguments)]
 pub fn verify(
     app_key: &str,
@@ -87,15 +68,15 @@ pub fn verify(
     window: u64,
 ) -> Result<(), RestAuthError> {
     let get = |k: &str| params.get(k).map(String::as_str);
-    if get("auth_version") != Some("1.0") {
-        return Err(RestAuthError::BadVersion);
-    }
-    // S3: constant-time key compare, mirroring the signature compare below —
-    // a missing key is the empty string (the length-mismatch path of the same
-    // constant-time fold), so absence and wrongness are indistinguishable in
-    // both result AND timing.
+    // S3: constant-time key compare FIRST, before `auth_version`, so an
+    // unauthenticated caller cannot enumerate valid `app_id`s by omitting or
+    // corrupting `auth_version` (unknown app_id and wrong/missing auth_key both
+    // return the same generic 401 message).
     if !constant_time_eq(get("auth_key").unwrap_or(""), app_key) {
         return Err(RestAuthError::KeyMismatch);
+    }
+    if get("auth_version") != Some("1.0") {
+        return Err(RestAuthError::BadVersion);
     }
     let ts: u64 = get("auth_timestamp")
         .ok_or(RestAuthError::MissingParam)?
@@ -104,11 +85,6 @@ pub fn verify(
     if now.abs_diff(ts) > window {
         return Err(RestAuthError::Expired);
     }
-    // Enforce body_md5 whenever the signed request committed to one (the param is
-    // present) OR a body was received. This closes a body-stripping gap: a captured
-    // request whose body is removed in transit still carries the signed `body_md5`
-    // param, so the signature alone would pass — without this check verify would
-    // accept the now-empty body. md5_hex(b"") won't match the committed hash.
     if !body.is_empty() || get("body_md5").is_some() {
         match get("body_md5") {
             Some(m) if constant_time_eq(m, &md5_hex(body)) => {}
@@ -116,9 +92,6 @@ pub fn verify(
         }
     }
     let signature = get("auth_signature").ok_or(RestAuthError::MissingParam)?;
-    // Keys are lowercased here, so two raw keys differing only by case would
-    // collapse with the survivor picked by `HashMap` order — the signature must
-    // be a function of the request, not of iteration order.
     let mut signed: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in params {
         if signed.insert(k.to_lowercase(), v.clone()).is_some() {

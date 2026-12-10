@@ -1,7 +1,3 @@
-//! The dispatcher actor: a spawned task draining a bounded mpsc, running a
-//! trailing batch window, coalescing per app, filtering per endpoint by
-//! `event_types`, signing, and handing deliveries to a `WebhookTransport`.
-
 use crate::app::AppManager;
 use crate::webhook::event::WebhookEvent;
 use crate::webhook::occupancy::OccupancySource;
@@ -11,13 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Injectable wall clock so `time_ms` is deterministic under test.
 pub trait Clock: Send + Sync {
-    /// Unix epoch milliseconds at flush.
     fn now_ms(&self) -> u64;
 }
 
-/// Production clock: `SystemTime::now()`.
 pub struct SystemClock;
 
 impl Clock for SystemClock {
@@ -29,7 +22,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// Fixed clock for tests.
 pub struct FixedClock(pub u64);
 
 impl Clock for FixedClock {
@@ -38,23 +30,13 @@ impl Clock for FixedClock {
     }
 }
 
-/// The actor. Owns the mailbox, the window, the apps source, the clock, and the
-/// transport. `run` consumes it.
 pub struct WebhookDispatcher {
     rx: mpsc::Receiver<WebhookEvent>,
     apps: Arc<dyn AppManager>,
     transport: Arc<dyn WebhookTransport>,
     clock: Arc<dyn Clock>,
     batch_ms: u64,
-    /// Grace window before a debounced `channel_vacated` / `member_removed`
-    /// fires (Task D1; extended to member_removed by re-audit R12b). `0` means
-    /// fire immediately.
     vacated_grace_ms: u64,
-    /// Occupancy/presence lookup used to re-check (a) the subscription_count
-    /// before a debounced vacated fires and (b) the user's presence before a
-    /// debounced member_removed fires. If ever combined with a grace window as
-    /// `None`, the re-check is skipped and the event fires after the grace
-    /// (see `flush`).
     occupancy: Option<Arc<dyn OccupancySource>>,
 }
 
@@ -79,11 +61,8 @@ impl WebhookDispatcher {
         }
     }
 
-    /// Drain the mailbox forever. On the first event into an empty batch, start a
-    /// trailing `batch_ms` timer; keep accumulating until it fires, then flush.
     pub async fn run(mut self) {
         loop {
-            // Block until the first event of a new batch (or shutdown).
             let first = match self.rx.recv().await {
                 Some(e) => e,
                 None => return, // all senders dropped
@@ -91,7 +70,6 @@ impl WebhookDispatcher {
             let mut batch = vec![first];
             let deadline = tokio::time::Instant::now() + Duration::from_millis(self.batch_ms);
 
-            // Accumulate until the trailing window elapses.
             loop {
                 tokio::select! {
                     biased;
@@ -107,35 +85,6 @@ impl WebhookDispatcher {
         }
     }
 
-    /// Partition by app, then per configured endpoint filter by `event_types`,
-    /// build+sign one envelope, and deliver.
-    ///
-    /// There is deliberately NO opposing-pair coalescing within a batch: the
-    /// hosted Channels webhooks doc
-    /// (https://pusher.com/docs/channels/server_api/webhooks/) scopes its
-    /// "delay of up to three seconds" and its reconnect-only suppression to
-    /// `channel_vacated` / `member_removed` — an already-fired
-    /// `channel_occupied` or `member_added` is never cancelled. So a channel
-    /// created and vacated within one window still gets BOTH events on hosted
-    /// Channels. The former 1:1 occupied↔vacated / member_added↔member_removed
-    /// cancellation (audit finding R12a) delivered NEITHER and was removed for
-    /// parity; reconnect suppression is provided by the grace + occupancy
-    /// recheck below (extended to `member_removed` by re-audit R12b).
-    ///
-    /// When `vacated_grace_ms > 0` each surviving `channel_vacated` AND
-    /// `member_removed` is NOT delivered inline; instead a detached task sleeps
-    /// `vacated_grace_ms`, re-checks occupancy (the channel's cluster
-    /// subscription_count for vacated; the user's presence for member_removed),
-    /// and fires only if the channel is still empty / the user still gone
-    /// (Task D1 + R12b). All other survivors deliver inline exactly as before.
-    ///
-    /// The re-check needs an occupancy source. With `occupancy = None` (a
-    /// wiring the production paths never produce — grace is only ever passed
-    /// alongside a source) the re-check is SKIPPED and the event still fires
-    /// after the grace window: fire-without-re-check matches single-node
-    /// behavior, and an event delivered late-but-once beats a dropped webhook.
-    /// The misconfiguration is logged once per event as an `error!` instead of
-    /// panicking the dispatcher (G9).
     async fn flush(&self, batch: Vec<WebhookEvent>) {
         use std::collections::HashMap;
         let mut by_app: HashMap<String, Vec<WebhookEvent>> = HashMap::new();
@@ -143,22 +92,11 @@ impl WebhookDispatcher {
             by_app.entry(e.app().to_string()).or_default().push(e);
         }
 
-        // Deferral engages on the grace window alone (the re-check additionally
-        // needs an occupancy source — see the spawned task below), so a
-        // grace-without-source wiring degrades gracefully instead of hitting a
-        // construction invariant.
         let defer_reconnect_grace = self.vacated_grace_ms > 0;
 
         for (app_id, events) in by_app {
-            // No coalescing — see the doc comment above (R12a: Pusher delivers
-            // both sides of a create-and-vacate within one window; suppression
-            // belongs to the reconnect path, not the batch window).
             let survivors = events;
 
-            // With a grace window configured, peel surviving vacated and
-            // member_removed events off for the debounced grace+recheck
-            // (R12b: the doc scopes the delay to BOTH); everything else
-            // delivers inline now.
             let (deferred_grace, immediate): (Vec<WebhookEvent>, Vec<WebhookEvent>) =
                 if defer_reconnect_grace {
                     survivors.into_iter().partition(|e| {
@@ -175,7 +113,6 @@ impl WebhookDispatcher {
             if !immediate.is_empty() {
                 let app = match self.apps.by_id(&app_id).await {
                     Ok(crate::app::AppLookup::Found(a)) => a,
-                    // App vanished OR was disabled (hot-reload race): drop.
                     Ok(_) => continue,
                     Err(e) => {
                         tracing::warn!(error = %e, "webhook app lookup failed; skipping cycle");
@@ -193,19 +130,9 @@ impl WebhookDispatcher {
                 }
             }
 
-            // Grace-configured path: spawn one detached grace task per surviving
-            // vacated / member_removed event. It re-fetches the app at FIRE time
-            // (config may have changed) and re-times the envelope with the
-            // fire-time clock. The occupancy re-check runs only when a source is
-            // configured: with `None` the task logs one `error!` per event and
-            // fires after the grace WITHOUT the re-check (single-node parity) —
-            // deliberately not a panic and not a drop: an event delivered
-            // late-but-once beats a dropped webhook (G9).
             if !deferred_grace.is_empty() {
                 let occupancy = self.occupancy.clone();
                 for event in deferred_grace {
-                    // The re-check key: the channel (vacated) or the user in the
-                    // channel (member_removed).
                     let (app, channel, user_id) = match &event {
                         WebhookEvent::ChannelVacated { app, channel } => {
                             (app.clone(), channel.clone(), None)
@@ -263,7 +190,6 @@ impl WebhookDispatcher {
                         }
                         let resolved = match apps.by_id(&app).await {
                             Ok(crate::app::AppLookup::Found(a)) => a,
-                            // App vanished or disabled: drop.
                             Ok(_) => return,
                             Err(e) => {
                                 tracing::warn!(error = %e, "webhook app lookup failed; skipping cycle");
@@ -286,12 +212,6 @@ impl WebhookDispatcher {
         }
     }
 
-    /// Per-endpoint filter (`event_types`) + build/sign + deliver for one app's
-    /// surviving events. Shared by the immediate flush path and the deferred
-    /// vacated firing so the loop is written once (DRY). `deliver` spawns the
-    /// attempt loop and returns immediately; the `delivered_ok` / `delivered_failed`
-    /// counters are bumped inside that spawned task (in the transport), so the
-    /// dispatcher never blocks on a slow/failing endpoint.
     async fn deliver_app_events(
         transport: &dyn WebhookTransport,
         app: &crate::app::App,

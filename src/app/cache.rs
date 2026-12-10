@@ -1,8 +1,9 @@
 use super::l2::{L2Hit, RedisAppCache};
 use super::{App, AppLookup, AppLookupError, AppManager};
 use moka::future::Cache;
+use moka::Expiry;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
@@ -12,19 +13,47 @@ pub struct CacheConfig {
     pub neg_ttl_secs: u64,
 }
 
-/// Outcome of a cache-miss load, distinguishing "not found" (cache as negative)
-/// from "found but disabled" (cache as disabled, positive TTL like Found) and a
-/// real backend error (propagate, never cache).
-enum LoadErr {
-    NotFound,
+#[derive(Clone)]
+enum CachedEntry {
+    Found(Arc<App>),
     Disabled,
-    Lookup(AppLookupError),
+    NotFound,
+}
+
+impl From<CachedEntry> for AppLookup {
+    fn from(entry: CachedEntry) -> Self {
+        match entry {
+            CachedEntry::Found(app) => AppLookup::Found(app),
+            CachedEntry::Disabled => AppLookup::Disabled,
+            CachedEntry::NotFound => AppLookup::NotFound,
+        }
+    }
+}
+
+struct LookupExpiry {
+    pos_ttl: Duration,
+    neg_ttl: Duration,
+}
+
+impl Expiry<String, CachedEntry> for LookupExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &String,
+        value: &CachedEntry,
+        _created_at: Instant,
+    ) -> Option<Duration> {
+        Some(match value {
+            CachedEntry::Found(_) | CachedEntry::Disabled => self.pos_ttl,
+            CachedEntry::NotFound => self.neg_ttl,
+        })
+    }
 }
 
 enum LookupBy {
     Id(String),
     Key(String),
 }
+
 impl LookupBy {
     async fn load_from_l2(&self, l2: &RedisAppCache) -> Result<Option<L2Hit>, AppLookupError> {
         match self {
@@ -32,14 +61,14 @@ impl LookupBy {
             LookupBy::Key(k) => l2.get_key(k).await,
         }
     }
-    /// Persist the disabled marker under THIS lookup's alias (the id- or the
-    /// key-keyed L2 entry — a disabled answer only knows the alias it probed).
+
     async fn mark_disabled_l2(&self, l2: &RedisAppCache) -> Result<(), AppLookupError> {
         match self {
             LookupBy::Id(id) => l2.put_disabled_id(id).await,
             LookupBy::Key(k) => l2.put_disabled_key(k).await,
         }
     }
+
     async fn load_from_driver(&self, d: &dyn AppManager) -> Result<AppLookup, AppLookupError> {
         match self {
             LookupBy::Id(id) => d.by_id(id).await,
@@ -50,12 +79,7 @@ impl LookupBy {
 
 pub struct CachingAppManager {
     inner: Arc<dyn AppManager>,
-    pos: Cache<String, Arc<App>>,
-    neg: Cache<String, ()>,
-    /// R1: disabled apps cached under their own keyspace with the POSITIVE TTL
-    /// (like `Found`) — a disabled answer is as stable as a found one, and must
-    /// never be conflated with `neg`'s NotFound (REST maps them 403 vs 401).
-    dis: Cache<String, ()>,
+    cache: Cache<String, CachedEntry>,
     l2: Option<Arc<RedisAppCache>>,
 }
 
@@ -65,99 +89,60 @@ impl CachingAppManager {
         cfg: CacheConfig,
         l2: Option<Arc<RedisAppCache>>,
     ) -> Self {
-        let pos = Cache::builder()
-            .max_capacity(cfg.max_capacity)
-            .time_to_live(Duration::from_secs(cfg.ttl_secs))
+        let capacity = cfg.max_capacity.saturating_add(cfg.neg_max);
+        let cache = Cache::builder()
+            .max_capacity(capacity)
+            .expire_after(LookupExpiry {
+                pos_ttl: Duration::from_secs(cfg.ttl_secs),
+                neg_ttl: Duration::from_secs(cfg.neg_ttl_secs),
+            })
             .build();
-        let neg = Cache::builder()
-            .max_capacity(cfg.neg_max)
-            .time_to_live(Duration::from_secs(cfg.neg_ttl_secs))
-            .build();
-        let dis = Cache::builder()
-            .max_capacity(cfg.max_capacity)
-            .time_to_live(Duration::from_secs(cfg.ttl_secs))
-            .build();
-        Self {
-            inner,
-            pos,
-            neg,
-            dis,
-            l2,
-        }
+        Self { inner, cache, l2 }
     }
 
     async fn cached(&self, pkey: String, by: LookupBy) -> Result<AppLookup, AppLookupError> {
-        if self.neg.get(&pkey).await.is_some() {
-            return Ok(AppLookup::NotFound);
-        }
-        if self.dis.get(&pkey).await.is_some() {
-            return Ok(AppLookup::Disabled);
-        }
         let inner = self.inner.clone();
         let l2 = self.l2.clone();
-        let res = self
-            .pos
-            .try_get_with(pkey.clone(), async move {
-                // L2 first — best-effort: errors degrade to the driver, never fail the lookup.
+        self.cache
+            .try_get_with(pkey, async move {
                 if let Some(l2) = &l2 {
                     match by.load_from_l2(l2).await {
-                        Ok(Some(L2Hit::Found(app))) => return Ok(app),
-                        Ok(Some(L2Hit::Disabled)) => return Err(LoadErr::Disabled),
+                        Ok(Some(L2Hit::Found(app))) => return Ok(CachedEntry::Found(app)),
+                        Ok(Some(L2Hit::Disabled)) => return Ok(CachedEntry::Disabled),
                         Ok(None) => {}
                         Err(e) => tracing::warn!(error = %e, "app L2 get failed; using driver"),
                     }
                 }
-                match by.load_from_driver(&*inner).await {
-                    Ok(AppLookup::Found(app)) => {
+                match by.load_from_driver(&*inner).await? {
+                    AppLookup::Found(app) => {
                         if let Some(l2) = &l2 {
                             if let Err(e) = l2.put(&app).await {
                                 tracing::warn!(error = %e, "app L2 put failed (ignored)");
                             }
                         }
-                        Ok(app)
+                        Ok(CachedEntry::Found(app))
                     }
-                    Ok(AppLookup::Disabled) => {
+                    AppLookup::Disabled => {
                         if let Some(l2) = &l2 {
                             if let Err(e) = by.mark_disabled_l2(l2).await {
                                 tracing::warn!(error = %e, "app L2 disabled-mark failed (ignored)");
                             }
                         }
-                        Err(LoadErr::Disabled)
+                        Ok(CachedEntry::Disabled)
                     }
-                    Ok(AppLookup::NotFound) => Err(LoadErr::NotFound),
-                    Err(e) => Err(LoadErr::Lookup(e)),
+                    AppLookup::NotFound => Ok(CachedEntry::NotFound),
                 }
             })
-            .await;
-
-        match res {
-            Ok(app) => Ok(AppLookup::Found(app)),
-            Err(arc) => match &*arc {
-                LoadErr::NotFound => {
-                    self.neg.insert(pkey, ()).await;
-                    Ok(AppLookup::NotFound)
-                }
-                LoadErr::Disabled => {
-                    self.dis.insert(pkey, ()).await;
-                    Ok(AppLookup::Disabled)
-                }
-                LoadErr::Lookup(e) => Err(e.clone()),
-            },
-        }
+            .await
+            .map(AppLookup::from)
+            .map_err(|arc: Arc<AppLookupError>| (*arc).clone())
     }
 
-    /// Evict an app from L1 (positive + negative + disabled, both id and key
-    /// aliases) and L2. L2 errors are best-effort (logged). Carries `key` so the
-    /// key alias evicts reliably without waiting for TTL.
     pub async fn invalidate(&self, id: &str, key: &str) {
-        let id_pkey = format!("id:{id}");
-        let key_pkey = format!("key:{key}");
-        self.pos.invalidate(&id_pkey).await;
-        self.pos.invalidate(&key_pkey).await;
-        self.neg.invalidate(&id_pkey).await;
-        self.neg.invalidate(&key_pkey).await;
-        self.dis.invalidate(&id_pkey).await;
-        self.dis.invalidate(&key_pkey).await;
+        self.cache.invalidate(&format!("id:{id}")).await;
+        if !key.is_empty() {
+            self.cache.invalidate(&format!("key:{key}")).await;
+        }
         if let Some(l2) = &self.l2 {
             if let Err(e) = l2.del(id, key).await {
                 tracing::warn!(error = %e, "L2 del during invalidate failed (ignored)");
@@ -172,26 +157,15 @@ impl AppManager for CachingAppManager {
         self.cached(format!("id:{id}"), LookupBy::Id(id.to_string()))
             .await
     }
+
     async fn by_key(&self, key: &str) -> Result<AppLookup, AppLookupError> {
         self.cached(format!("key:{key}"), LookupBy::Key(key.to_string()))
             .await
     }
 
     fn by_key_cached(&self, key: &str) -> Option<Result<AppLookup, AppLookupError>> {
-        // SYNC L1-ONLY probe. Use the SAME pkey format as `by_key`. Touch ONLY the
-        // in-memory `neg`/`dis`/`pos` moka caches — never `inner` (the driver) or
-        // `l2` (Redis): those are the I/O we offload. `block_on` of an in-memory
-        // moka `get` is instant (no reactor/IO is driven — it is exactly what
-        // today's establish `block_on` already drives on a hit). The cache never
-        // stores errors, so this never yields `Some(Err(_))`.
-        let pkey = format!("key:{key}");
-        if futures_executor::block_on(self.neg.get(&pkey)).is_some() {
-            return Some(Ok(AppLookup::NotFound));
-        }
-        if futures_executor::block_on(self.dis.get(&pkey)).is_some() {
-            return Some(Ok(AppLookup::Disabled));
-        }
-        futures_executor::block_on(self.pos.get(&pkey)).map(|app| Ok(AppLookup::Found(app)))
+        futures_executor::block_on(self.cache.get(&format!("key:{key}")))
+            .map(|entry| Ok(AppLookup::from(entry)))
     }
 
     async fn probe(&self) -> Result<(), AppLookupError> {

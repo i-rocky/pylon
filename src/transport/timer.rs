@@ -52,107 +52,50 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-/// A connection identifier within a worker — the slab token (== `mio::Token`
-/// value) the worker keys its connection table on.
 type ConnId = usize;
 
-/// An action the wheel says is due for a connection at the current time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Due {
-    /// The connection has been idle for `activity_timeout`: send a `pusher:ping`.
-    /// The worker, after queuing the ping, calls
-    /// [`mark_ping_sent`](TimerWheel::mark_ping_sent) to arm the pong deadline.
     Ping(ConnId),
-    /// A `pusher:ping` went unanswered for `pong_timeout`: close with code 4201.
     Close4201(ConnId),
-    /// The connection reached its maximum lifetime (`established_at +
-    /// max_conn_lifetime`): close with code 4202 ("Closed after inactivity").
     Close4202(ConnId),
-    /// A pre-session connection blew the handshake deadline (`accepted_at +
-    /// `handshake_timeout_ms`): close it and reclaim its slot. No WS session
-    /// exists, so the worker tears the TCP connection down without a close
-    /// frame.
     HandshakeTimeout(ConnId),
 }
 
-/// Which deadline a connection is currently waiting on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
-    /// Idle deadline — fire a ping when it elapses.
     Idle,
-    /// Pong deadline — close 4201 when it elapses (a ping is outstanding).
     Pong,
-    /// Max-lifetime deadline — close 4202 when it elapses. ABSOLUTE from
-    /// establishment; only ever set by [`TimerWheel::arm_lifetime`], never
-    /// rescheduled by activity.
     Lifetime,
-    /// Pre-session handshake deadline — reap when it elapses. ABSOLUTE from
-    /// accept; only ever set by [`TimerWheel::arm_handshake`], never
-    /// rescheduled by activity, cleared by [`TimerWheel::clear_handshake`] at
-    /// session establish.
     Handshake,
 }
 
-/// The connection's current (live) scheduled timer. A timeline entry is only
-/// honoured by [`due`](TimerWheel::due) if it matches this — any earlier
-/// timeline entry for the same connection is stale and skipped.
 #[derive(Clone, Copy)]
 struct Timer {
     deadline_ms: u64,
     kind: Kind,
 }
 
-/// One scheduled timeline bucket member: a connection plus which of its
-/// deadlines the bucket records. Needed because a connection can be waiting on
-/// a liveness timer AND a lifetime timer simultaneously — the `kind` tag tells
-/// `due` which side table to validate the entry against.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Slot {
     conn: ConnId,
     kind: Kind,
 }
 
-/// Per-worker liveness timer wheel: idle-ping after `activity_timeout`, then
-/// `4201` close after `pong_timeout` with no pong; plus the absolute
-/// max-connection-lifetime `4202` close (Pusher: currently 24 h).
 pub struct TimerWheel {
-    /// Idle timeout in ms (`activity_timeout` seconds).
     activity_timeout_ms: u64,
-    /// Pong timeout in ms (`pong_timeout` seconds).
     pong_timeout_ms: u64,
-    /// Absolute deadline (ms) → the connections scheduled to expire then. A
-    /// connection appears under at most one deadline PER KIND (liveness,
-    /// lifetime, handshake) at a time: re-arms and teardown eagerly scrub the
-    /// superseded slot, so no stale entries linger for
-    /// [`due`](Self::due) to skip. A `Vec` (not a set) is fine: a
-    /// `(connection, kind)` pair is inserted under a deadline at most once per
-    /// schedule call.
-    timeline: BTreeMap<u64, Vec<Slot>>,
-    /// Each connection's *current* liveness timer (idle or pong). The source of
-    /// truth for `Kind::Idle`/`Kind::Pong` timeline entries; the timeline is an
-    /// index into it that is kept slot-exact by the eager scrub on re-arm.
+    timeline: BTreeMap<u64, std::collections::HashSet<Slot>>,
     live: HashMap<ConnId, Timer>,
-    /// Each connection's armed max-lifetime deadline (absolute ms). The source
-    /// of truth for `Kind::Lifetime` timeline entries. Never rewritten by
-    /// `touch`/`mark_ping_sent` — the lifetime is not activity-relative.
     lifetime: HashMap<ConnId, u64>,
-    /// Each connection's armed pre-session handshake deadline (absolute ms,
-    /// from accept). The source of truth for `Kind::Handshake` timeline
-    /// entries. Never rewritten by `touch`/`mark_ping_sent` (dribbled bytes are
-    /// activity on the liveness timer only) — the deadline is absolute from
-    /// accept; cleared at session establish.
     handshake: HashMap<ConnId, u64>,
 }
 
 impl TimerWheel {
-    /// Build a wheel with the default timeouts (120 s idle / 30 s pong). Tests use
-    /// this so the in-ms assertions match the default seconds.
     pub fn new() -> Self {
         Self::with_timeouts(120, 30)
     }
 
-    /// Build a wheel from the configured `activity_timeout` / `pong_timeout`
-    /// (seconds), converted to the ms the wheel works in.
     pub fn with_timeouts(activity_timeout_secs: u32, pong_timeout_secs: u32) -> Self {
         Self {
             activity_timeout_ms: activity_timeout_secs as u64 * 1000,
@@ -164,88 +107,48 @@ impl TimerWheel {
         }
     }
 
-    /// Record inbound activity on `conn` at `now_ms`: (re)schedule its idle
-    /// deadline at `now + activity_timeout`. If a ping was outstanding (a pong
-    /// deadline was armed), this supersedes it — i.e. a pong arriving in time
-    /// cancels the pending `4201` close (any inbound frame clears the pong
-    /// deadline). Does NOT touch an armed lifetime deadline: that is absolute
-    /// from establishment, not activity-relative.
     pub fn touch(&mut self, conn: ConnId, now_ms: u64) {
         let deadline_ms = now_ms.saturating_add(self.activity_timeout_ms);
         self.schedule(conn, deadline_ms, Kind::Idle);
     }
 
-    /// Arm the pong deadline for `conn` after a `pusher:ping` was sent at
-    /// `now_ms`: schedule a `4201` close at `now + pong_timeout`. Supersedes the
-    /// idle deadline that just fired. Does NOT touch an armed lifetime deadline.
     pub fn mark_ping_sent(&mut self, conn: ConnId, now_ms: u64) {
         let deadline_ms = now_ms.saturating_add(self.pong_timeout_ms);
         self.schedule(conn, deadline_ms, Kind::Pong);
     }
 
-    /// Arm `conn`'s max-connection-lifetime deadline at the ABSOLUTE
-    /// `deadline_ms` (the worker passes `established_at +
-    /// max_conn_lifetime_secs × 1000`). Called ONCE per session, at establish;
-    /// nothing on the activity path reschedules it, so it always fires at
-    /// exactly the armed deadline. A connection without a lifetime configured
-    /// is simply never armed.
     pub fn arm_lifetime(&mut self, conn: ConnId, deadline_ms: u64) {
-        // Defensive: a re-arm replaces the previous slot instead of stranding
-        // it (the method is documented once-per-session, but the wheel must
-        // not bloat if a caller ever disobeys).
         if let Some(old) = self.lifetime.insert(conn, deadline_ms) {
             self.scrub(conn, old, Kind::Lifetime);
         }
-        self.timeline.entry(deadline_ms).or_default().push(Slot {
+        self.timeline.entry(deadline_ms).or_default().insert(Slot {
             conn,
             kind: Kind::Lifetime,
         });
     }
 
-    /// Arm `conn`'s pre-session handshake deadline at the ABSOLUTE
-    /// `deadline_ms` (the worker passes `accepted_at + handshake_timeout_ms`).
-    /// Called ONCE per connection, at accept; nothing on the activity path
-    /// reschedules it (a dribbling slowloris `touch`es only the liveness
-    /// timer), so it always fires at exactly the armed deadline unless
-    /// [`clear_handshake`](Self::clear_handshake) runs first (session
-    /// establish) or the connection is [`remove`](Self::remove)d.
     pub fn arm_handshake(&mut self, conn: ConnId, deadline_ms: u64) {
-        // Defensive: same replace-don't-strand rule as `arm_lifetime`.
         if let Some(old) = self.handshake.insert(conn, deadline_ms) {
             self.scrub(conn, old, Kind::Handshake);
         }
-        self.timeline.entry(deadline_ms).or_default().push(Slot {
+        self.timeline.entry(deadline_ms).or_default().insert(Slot {
             conn,
             kind: Kind::Handshake,
         });
     }
 
-    /// Clear `conn`'s armed handshake deadline (the session established within
-    /// the window): drops BOTH the side-table entry and its timeline slot, so
-    /// the deadline cannot fire on an established connection and nothing
-    /// lingers for [`due`](Self::due) to sweep later.
     pub fn clear_handshake(&mut self, conn: ConnId) {
         if let Some(deadline_ms) = self.handshake.remove(&conn) {
             self.scrub(conn, deadline_ms, Kind::Handshake);
         }
     }
 
-    /// Drop `conn`'s LIVENESS timer only (idle or pong), leaving any armed
-    /// absolute deadlines (lifetime, handshake) in place. Used by the worker's
-    /// `Due::Ping` path when it finds no session: the pre-session connection's
-    /// idle timer is spurious (only established sessions are pinged), but its
-    /// handshake deadline must survive so the slowloris reap still fires.
-    /// The liveness timeline slot is scrubbed, not left for a lazy skip.
     pub fn clear_liveness(&mut self, conn: ConnId) {
         if let Some(t) = self.live.remove(&conn) {
             self.scrub(conn, t.deadline_ms, t.kind);
         }
     }
 
-    /// Drop `conn` from the wheel entirely (on connection close, any reason):
-    /// every side-table entry AND every timeline slot goes now, so a recycled
-    /// slab token is never matched against an old timer and no slot lingers
-    /// at a possibly 24 h-out lifetime deadline.
     pub fn remove(&mut self, conn: ConnId) {
         if let Some(t) = self.live.remove(&conn) {
             self.scrub(conn, t.deadline_ms, t.kind);
@@ -258,27 +161,12 @@ impl TimerWheel {
         }
     }
 
-    /// Advance the wheel to `now_ms` and return everything that has come due:
-    /// `Due::Ping` for each idle-expired connection, `Due::Close4201` for each
-    /// pong-timed-out connection, `Due::Close4202` for each lifetime-expired
-    /// connection. Pops every timeline bucket at or before `now_ms` and
-    /// validates each entry against its kind's side table — defense in depth:
-    /// the eager scrub on re-arm/teardown already keeps the timeline free of
-    /// superseded entries, and the validation would discard any that slipped
-    /// through. `O(due-count)`, never `O(N-conns)`.
     pub fn due(&mut self, now_ms: u64) -> Vec<Due> {
         let mut out = Vec::new();
-        // Pop every bucket whose deadline has elapsed. `split_off(&(now+1))`
-        // leaves the future buckets in `self.timeline` and hands us the expired
-        // ones (keys <= now_ms).
         let mut expired = self.timeline.split_off(&(now_ms + 1));
         std::mem::swap(&mut expired, &mut self.timeline);
         for (deadline_ms, slots) in expired {
             for slot in slots {
-                // Honour the entry only if it is still this connection's live
-                // timer of that kind at this exact deadline; otherwise it was
-                // superseded by a touch/mark_ping_sent (or the connection was
-                // removed).
                 match slot.kind {
                     Kind::Idle | Kind::Pong => {
                         if let Some(t) = self.live.get(&slot.conn) {
@@ -291,18 +179,11 @@ impl TimerWheel {
                             }
                         }
                     }
-                    // The lifetime deadline is never rescheduled: honour the
-                    // entry iff the side table still arms this exact deadline
-                    // (a `remove` between arming and firing drops it).
                     Kind::Lifetime => {
                         if self.lifetime.get(&slot.conn) == Some(&deadline_ms) {
                             out.push(Due::Close4202(slot.conn));
                         }
                     }
-                    // Same for the handshake deadline: honoured iff the side
-                    // table still arms this exact deadline (a
-                    // `clear_handshake` at establish or a `remove` at close
-                    // drops it).
                     Kind::Handshake => {
                         if self.handshake.get(&slot.conn) == Some(&deadline_ms) {
                             out.push(Due::HandshakeTimeout(slot.conn));
@@ -314,11 +195,6 @@ impl TimerWheel {
         out
     }
 
-    /// (Re)schedule `conn`'s liveness timer to fire at `deadline_ms` with
-    /// `kind`: scrub the superseded timeline entry (G6 — re-arms must not
-    /// accrue stale buckets for [`due`](Self::due) to skip up to
-    /// `activity_timeout` later), then update the side table and insert the
-    /// fresh timeline entry.
     fn schedule(&mut self, conn: ConnId, deadline_ms: u64, kind: Kind) {
         let superseded = self.live.get(&conn).copied();
         if let Some(old) = superseded {
@@ -328,22 +204,14 @@ impl TimerWheel {
         self.timeline
             .entry(deadline_ms)
             .or_default()
-            .push(Slot { conn, kind });
+            .insert(Slot { conn, kind });
     }
 
-    /// Eagerly remove `conn`'s `kind` timeline entry at `deadline_ms` (and the
-    /// bucket itself once empty). Called on every re-arm and every teardown
-    /// path, so the timeline never carries an entry the side tables would
-    /// only lazily discard — a chatty connection holds exactly one liveness
-    /// slot, an early disconnect leaves nothing parked at its (possibly
-    /// 24 h-out) lifetime/handshake deadline.
     fn scrub(&mut self, conn: ConnId, deadline_ms: u64, kind: Kind) {
         if let std::collections::btree_map::Entry::Occupied(mut bucket) =
             self.timeline.entry(deadline_ms)
         {
-            bucket
-                .get_mut()
-                .retain(|s| !(s.conn == conn && s.kind == kind));
+            bucket.get_mut().remove(&Slot { conn, kind });
             if bucket.get().is_empty() {
                 bucket.remove();
             }
@@ -357,22 +225,18 @@ impl Default for TimerWheel {
     }
 }
 
-// ── test-only introspection ─────────────────────────────────────────────────
 impl TimerWheel {
-    /// Number of distinct deadline buckets currently in the timeline. Pins the
-    /// no-stale-bloat invariant (G6): a repeatedly re-armed connection must
-    /// keep this O(1), not grow one bucket per `touch`.
     #[cfg(test)]
     fn bucket_count(&self) -> usize {
         self.timeline.len()
     }
 
-    /// Total timeline slot entries across all buckets. At rest this must equal
-    /// `live.len() + lifetime.len() + handshake.len()` — every slot backed by
-    /// a side-table entry, no strays.
     #[cfg(test)]
     fn slot_count(&self) -> usize {
-        self.timeline.values().map(Vec::len).sum()
+        self.timeline
+            .values()
+            .map(std::collections::HashSet::len)
+            .sum()
     }
 }
 

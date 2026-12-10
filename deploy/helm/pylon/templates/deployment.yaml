@@ -8,7 +8,9 @@ metadata:
   labels:
     {{- include "pylon.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ include "pylon.plainNumber" .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "pylon.selectorLabels" . | nindent 6 }}
@@ -20,9 +22,19 @@ spec:
       maxUnavailable: 0
   template:
     metadata:
+      {{- if or (not .Values.existingSecret) .Values.podAnnotations }}
+      annotations:
+        {{- if not .Values.existingSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
       labels:
         {{- include "pylon.selectorLabels" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
       {{- $predrainMs := .Values.config.shutdownPredrainsMs | int64 }}
       {{- $graceMs := .Values.config.shutdownGraceMs | int64 }}
       {{- $sumMs := add $predrainMs $graceMs }}
@@ -63,7 +75,7 @@ spec:
               value: "7000"
             - name: PYLON_ADAPTER
               value: {{ .Values.config.adapter | quote }}
-            {{- if or .Values.config.redisUrl .Values.existingSecret }}
+            {{- if or .Values.config.redisUrl (and .Values.existingSecret (eq .Values.config.adapter "redis")) }}
             - name: PYLON_REDIS_URL
               valueFrom:
                 secretKeyRef:
@@ -86,6 +98,13 @@ spec:
             - name: PYLON_MEMORY_BUDGET_BYTES
               value: {{ include "pylon.plainNumber" .Values.config.memoryBudgetBytes | quote }}
             {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
 
           volumeMounts:
             - name: apps-config
@@ -99,11 +118,12 @@ spec:
             {{- toYaml .Values.readinessProbe | nindent 12 }}
 
           # lifecycle.preStop: optional extra pre-drain buffer if your ingress
-          # is slow to deregister pods from the LB.  Leave commented unless needed.
+          # is slow to deregister pods from the LB (K8s >= 1.29 native sleep —
+          # the release image is FROM scratch and has no /bin/sh).
           # lifecycle:
           #   preStop:
-          #     exec:
-          #       command: ["/bin/sh", "-c", "sleep 2"]
+          #     sleep:
+          #       seconds: 2
 
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

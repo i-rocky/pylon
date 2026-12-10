@@ -1,5 +1,3 @@
-//! App (tenant) definitions and the AppManager seam (static file, SQL, or Mongo).
-
 pub mod cache;
 pub mod invalidation;
 pub mod l2;
@@ -13,10 +11,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The seven webhook event names, in canonical order. The only legal `event_types`.
-/// `subscription_count` additionally requires the app's Subscription Count feature
-/// flag (`subscription_count_enabled`) at emission time — the webhook doc gates the
-/// event on the App-Settings toggle.
 pub const WEBHOOK_EVENT_TYPES: [&str; 7] = [
     "channel_occupied",
     "channel_vacated",
@@ -27,8 +21,7 @@ pub const WEBHOOK_EVENT_TYPES: [&str; 7] = [
     "subscription_count",
 ];
 
-/// A per-app webhook endpoint (apps.json `webhooks[]`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WebhookConfig {
     pub url: String,
     pub event_types: Vec<String>,
@@ -36,7 +29,22 @@ pub struct WebhookConfig {
     pub headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("WebhookConfig")
+            .field("url", &self.url)
+            .field("event_types", &self.event_types)
+            .field("headers", &redacted_headers)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct App {
     pub name: String,
     pub id: String,
@@ -57,8 +65,6 @@ pub struct App {
     #[serde(default)]
     pub webhooks: Vec<WebhookConfig>,
 
-    // Precomputed gates (NOT deserialized): set by `recompute_has_flags()` after
-    // load so the WS hot path is a single bool read. (mirrors soketi app.ts:203-208)
     #[serde(skip)]
     pub has_channel_occupied_webhooks: bool,
     #[serde(skip)]
@@ -79,8 +85,34 @@ fn default_enabled() -> bool {
     true
 }
 
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .field("key", &self.key)
+            .field("secret", &"[REDACTED]")
+            .field("enabled", &self.enabled)
+            .field("client_messages_enabled", &self.client_messages_enabled)
+            .field("capacity", &self.capacity)
+            .field(
+                "max_backend_events_per_second",
+                &self.max_backend_events_per_second,
+            )
+            .field(
+                "max_read_requests_per_second",
+                &self.max_read_requests_per_second,
+            )
+            .field(
+                "subscription_count_enabled",
+                &self.subscription_count_enabled,
+            )
+            .field("webhooks", &self.webhooks)
+            .finish()
+    }
+}
+
 impl App {
-    /// Recompute the `has_*` gates from `webhooks`. Call once after deserialization.
     pub fn recompute_has_flags(&mut self) {
         let any = |name: &str| {
             self.webhooks
@@ -96,20 +128,6 @@ impl App {
         self.has_subscription_count_webhooks = any("subscription_count");
     }
 
-    /// Fail-fast validation (spec §6), run both at load AND per-lookup — not
-    /// load only. The static-file app manager calls this once per app at
-    /// startup; the SQL and Mongo backends call it from every `by_id`/`by_key`
-    /// fetch (`src/app/sql.rs`'s `row_to_app`, `src/app/mongo.rs`'s `find`), so
-    /// a stored row that fails this check fails every lookup against it, not
-    /// just the first. Checks non-empty (and non-whitespace) `id`, `key` and
-    /// `secret` — a blank secret is a zero-length HMAC-SHA256 key, and since the
-    /// key ships in browser bundles by design, that lets anyone holding it forge
-    /// REST signatures, channel-auth tokens and `pusher:signin`; a colon-free
-    /// `key`; plus non-empty `event_types`, every entry one of the seven, and a
-    /// non-empty `url`. A dynamic backend row that fails here surfaces as
-    /// `AppLookupError::Decode`, which the REST auth path (`src/http/rest/auth.rs`)
-    /// renders as `503` rather than the disabled/not-found response the row
-    /// would otherwise produce.
     pub fn validate(&self) -> Result<(), String> {
         if self.id.trim().is_empty() {
             return Err(format!("app '{}': id is empty", self.id));
@@ -153,9 +171,7 @@ impl App {
 
 #[derive(Debug, Clone)]
 pub enum AppLookupError {
-    /// Transient backend failure (DB/Redis down, timeout). Reject retryably; do not cache.
     Backend(String),
-    /// A row/document could not be decoded into `App`. Operational bug; reject retryably.
     Decode(String),
 }
 impl std::fmt::Display for AppLookupError {
@@ -182,9 +198,6 @@ pub enum AppLookup {
 }
 
 impl AppLookup {
-    /// Collapse to the pre-R1 `Option`: `Some` only when found AND enabled.
-    /// For call sites that treat a disabled app exactly like a missing one
-    /// (webhook/cluster edges).
     pub fn into_enabled(self) -> Option<Arc<App>> {
         match self {
             AppLookup::Found(app) => Some(app),
@@ -194,8 +207,6 @@ impl AppLookup {
 }
 
 impl From<Option<Arc<App>>> for AppLookup {
-    /// Lift an `Option<Arc<App>>` (Some = enabled app) into the enum. Used by
-    /// in-memory managers and test doubles whose source already filters.
     fn from(v: Option<Arc<App>>) -> Self {
         match v {
             Some(app) => AppLookup::Found(app),
@@ -209,14 +220,6 @@ pub trait AppManager: Send + Sync {
     async fn by_key(&self, key: &str) -> Result<AppLookup, AppLookupError>;
     async fn by_id(&self, id: &str) -> Result<AppLookup, AppLookupError>;
 
-    /// SYNCHRONOUS L1-only probe for the per-core establish fast path.
-    ///
-    /// Returns `Some(result)` ONLY when the answer is known without performing any
-    /// I/O (a static-file scan, or an in-memory L1 cache hit). Returns `None` when
-    /// resolving would require a DB/Redis round-trip — the caller then offloads the
-    /// async [`Self::by_key`] to a tokio task and parks the connection rather than
-    /// blocking the worker. The default is `None`: a raw `SqlAppManager` /
-    /// `MongoAppManager` has no in-memory tier, so it always offloads.
     fn by_key_cached(&self, _key: &str) -> Option<Result<AppLookup, AppLookupError>> {
         None
     }

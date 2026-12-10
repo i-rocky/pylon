@@ -186,6 +186,7 @@ fn build_world(n: usize) -> SinkWorld {
         waker: std::sync::OnceLock::new(),
         dropped: AtomicU64::new(0),
         budget_saturated: AtomicBool::new(false),
+        inbox_full: AtomicBool::new(false),
     };
     let sink = BroadcastSink {
         workers: Arc::new(vec![Arc::new(slot)]),
@@ -234,7 +235,10 @@ fn reset_queues(world: &mut SinkWorld) {
         let dirty = std::mem::replace(slot, Connection::new(real, HIGH_WATER));
         slot.state = ConnState::Open;
         // Recover the parked spare for the next slot.
-        spare = dirty.into_stream();
+        spare = match dirty.into_io_handoff() {
+            pylon::transport::conn::IoHandoff::Plain(s)
+            | pylon::transport::conn::IoHandoff::Tls(s, _) => s,
+        };
     }
     world.spare = Some(spare);
 }

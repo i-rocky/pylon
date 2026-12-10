@@ -1,6 +1,3 @@
-//! Verify the `auth` token a client sends with `pusher:signin`. Mirrors
-//! `auth::channel::verify` but signs "<socket_id>::user::<user_data>".
-
 use crate::auth::signature::{constant_time_eq, user_signature};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -13,7 +10,6 @@ pub enum UserAuthError {
     BadSignature,
 }
 
-/// Verify `token` ("<app_key>:<hex_signature>") over the user_data string.
 pub fn verify(
     app_key: &str,
     app_secret: &str,

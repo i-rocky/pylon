@@ -58,7 +58,7 @@ fn gen_cert() -> (Vec<u8>, PathBuf, PathBuf) {
 
 /// Build a rustls ClientConfig that trusts ONLY our self-signed cert.
 fn tls_client_config(cert_der: &[u8]) -> Arc<rustls::ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    pylon::transport::tls::install_crypto_provider();
     let mut root_store = rustls::RootCertStore::empty();
     let cert = rustls::pki_types::CertificateDer::from(cert_der.to_vec());
     root_store

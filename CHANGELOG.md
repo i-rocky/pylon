@@ -6,6 +6,49 @@ pre-1.0 and versions track `Cargo.toml`.
 
 ## [Unreleased]
 
+### Security
+- **Empty `PYLON_ADMIN_TOKEN=` no longer grants unauthenticated access to `/admin/apps/{app_id}/invalidate`.** Empty values for `PYLON_ADMIN_TOKEN`, `PYLON_APP_DSN`, and `PYLON_APP_CACHE_REDIS_URL` are now treated as unset, and constant-time token comparison rejects empty expected tokens as defense-in-depth. Admin authentication also runs before body-limit rejections and uses RFC-7235 case-insensitive `Bearer` parsing.
+- **Closed REST app-ID enumeration oracle and HTTP Parameter Pollution.** `auth::rest::verify` now checks `auth_key` (constant-time) before `auth_version` so unauthenticated callers cannot distinguish valid `app_id`s from nonexistent ones. All REST endpoints now reject duplicate identical query keys with `400 Bad Request`.
+- **Webhook custom headers can no longer overwrite Pusher signatures or routing headers.** `build_signed_delivery` strips reserved Pusher and hop-by-hop/routing headers (`x-pusher-signature`, `x-pusher-key`, `content-type`, `host`, etc.) case-insensitively before applying the signed headers.
+- **Expanded webhook SSRF guard and bounded DNS resolution.** Blocked `0.0.0.0/8`, `198.18.0.0/15`, Teredo (`2001:0000::/32`), local-use NAT64 (`64:ff9b:1::/48`), and deprecated site-local (`fec0::/10`), and wrapped system DNS resolution in a 5-second timeout.
+- **Redacted secrets and credentials from `Debug` output.** `App.secret`, `WebhookConfig.headers`, `ServerConfig` tokens, and URL/DSN credentials (`redis_url`, `app_dsn`, `app_cache_redis_url`) are redacted in `fmt::Debug`.
+- **Rate-limited `/admin/*` and `terminate_user_connections`.** `/admin/apps/{app_id}/invalidate` is now covered by `node_rate_limit`, and `POST /apps/{app_id}/users/{user_id}/terminate_connections` now charges per-app event rate limits.
+- **Bound `deploy/docker/docker-compose.test.yml` service ports to `127.0.0.1`** instead of exposing unauthenticated test databases on `0.0.0.0`.
+
+### Added
+- **Replaced all bash scripts with a zero-dependency `xtask` workspace crate** (`cargo xtask test-no-infra`, `cargo xtask check-env-example`, `cargo xtask helm-test`, `cargo xtask tune [--dry-run]`), wired via `.cargo/config.toml` and CI.
+- **`ServerConfig::try_from_env() -> Result<ServerConfig, String>`** so library callers can handle configuration errors without `std::process::exit(1)`.
+- **Helm chart extensibility and hardening**: added `extraEnv`, `extraEnvFrom`, `podAnnotations`, `automountServiceAccountToken: false`, `seccompProfile: { type: RuntimeDefault }`, and `checksum/secret` pod annotations so secret updates trigger rollouts.
+
+### Changed
+- **Shared `reqwest::Client` with connect-time SSRF DNS resolver for webhooks**, eliminating per-delivery `reqwest::Client` / `rustls::ClientConfig` allocation and enabling HTTP keep-alive connection pooling, alongside a bounded in-flight delivery task semaphore.
+- **Strict startup validation for `PYLON_ADAPTER`, `PYLON_APP_MANAGER`, and `PYLON_TLS_CA`** — mistyped adapter/app-manager values or a stray `PYLON_TLS_CA` without cert/key now fail fast instead of silently falling back to local/static/plain mode.
+- **Removed dead code and unused dependencies**: dropped `rayon`, `axum/ws`, `sqlx/macros`, `ChannelState` fanout snapshots, and `Connection::into_stream`; gated test-only `Mode::Echo` behind `#[cfg(test)]`.
+- **Simplified internals and split monolithic files**: unified `CachingAppManager`'s three `moka` caches into a single cache with custom `Expiry`; consolidated Bearer/constant-time auth, `ClusterHandle::send_cmd`, and `wire::encode_raw`; split `src/transport/worker.rs` into focused submodules (`mod.rs`, `establish.rs`, `frames.rs`, `broadcast.rs`, `close.rs`, `tests.rs`); extracted inline unit test suites out of the largest production files; stripped redundant comment noise across `src/`.
+- **Removed host-crippling `net.core.{r,w}mem_max = 16384` and hardcoded 40 GiB `net.ipv4.tcp_mem`** from `deploy/systemd/99-pylon.sysctl.conf` and `cargo xtask tune`.
+- **Hardened GitHub Actions workflows**: added `conformance` unit tests to CI, upgraded `conformance.yml` to Node 22 with `permissions: { contents: read }` and `--locked`, added PR doc builds to `docs.yml`, and switched Docker `:latest` tagging in `release.yml` to `flavor: latest=auto` so prerelease tags no longer overwrite `:latest`.
+
+### Fixed
+- **Per-core transport & TLS reliability**:
+  - Capped per-tick socket reads in `drain_head_bytes` (64 KiB) and `read_frames` (256 KiB) and set rustls `buffer_limit` to prevent worker livelock and unbounded read buffering.
+  - Bounded `rest::serve` concurrency (`4096`), added HTTP/1 header read timeout (10s) and connection lifetime timeout (120s), and fixed `TlsRestStream::poll_write` backpressure and TLS `close_notify` (`Ok(0)`) EOF handling.
+  - Fixed `conn_counts` TOCTOU race in `finish_establish` by incrementing under the `DashMap` shard guard.
+  - Moved `EPOLLRDHUP` (`is_read_closed`) teardown after `is_readable()` so half-closed REST requests and final WS frames are not dropped.
+  - Fixed TLS `EINTR` handling in `write_ciphertext` / `TlsBatchSink` (preventing duplicate encrypted frames and spurious disconnects) and armed stranded `tls.wants_write()` after `read_frames`.
+  - Prevented parked (`pending_establish`) connections from being killed on early frames after `101 Switching Protocols`, and skipped WS `4200` frames on `Handshaking` sockets during shutdown drain.
+  - Moved `inbox_full` onto per-worker `WorkerSlot` so idle sibling workers cannot clear a saturated worker's overload signal.
+  - Added out-of-band `force_close` on `MailboxNotify` so full mailboxes can no longer defeat `terminate_user` / `purge_app` 4009 evictions.
+  - Switched `TimerWheel` buckets to `HashSet<Slot>` ($O(1)$ `scrub`), bounded `CacheStore` to `100_000` entries, spawned `psi_backstop_loop` on `env.runtime`, and walked `/proc/self/cgroup` for cgroup v2 memory limits.
+- **Clustering, Redis & App Storage**:
+  - Guarded `PRESENCE_LEAVE_LUA` on `HDEL == 0`, added `SREM` CAS to `USER_SIGNOUT_LUA`, stamped empty origin (`""`) in `user::reap_user`, fixed `RedisAdapter::unsubscribe` double-vacate when the sweeper wins `VACATE_LUA`, added local re-check in `cluster_unwatch`, aborted `sub_manager` in `RedisAdapter::drop`, and issued `DEL` on `cache_set` with `Duration::ZERO`.
+  - Replaced non-atomic `sweeplock` renewal with an atomic Lua CAS script.
+  - Propagated `PYLON_REDIS_PREFIX`, `ReconnectPolicy`, timeouts, Cluster-safe individual `DEL`s, and `ttl <= 0` guards to `RedisAppCache` and `AppInvalidator` (with `Drop` task abort).
+  - Added 10s timeouts to Redis, SQL, and Mongo clients, validated `capacity` via `u32::try_from` in `SqlAppManager`, and guarded `probe::spawn_probe` with `interval_secs.max(1)`.
+- **Protocol, Validation & Helm**:
+  - Fixed webhook retry budget integer underflow (`saturating_sub`).
+  - Rejected empty `#server-to-user-` user IDs with `400`, empty presence `user_id`, trailing garbage in `?version=`, mid-UTF-8 truncation in `SocketId::from_raw`, and duplicate `watched` IDs in `UserRegistry::watch`.
+  - Omitted `spec.replicas` in the Helm chart when `autoscaling.enabled=true` (preventing `helm upgrade` from fighting HPA), and gated `PYLON_REDIS_URL` injection under `existingSecret` on `config.adapter == "redis"`.
+
 ## [0.5.2] - 2026-09-24
 
 ### Added

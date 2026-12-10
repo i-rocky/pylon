@@ -1,9 +1,3 @@
-//! Per-connection token-bucket rate limiter for client events (Pusher: 10
-//! client events/sec/connection). `limit == 0` means unlimited.
-//!
-//! The bucket is a `crate::rate::TokenBucket` whose capacity and refill rate
-//! are both `limit`.
-
 use crate::rate::TokenBucket;
 use std::time::Instant;
 

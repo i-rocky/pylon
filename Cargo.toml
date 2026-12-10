@@ -22,9 +22,8 @@ dhat-heap = ["dep:dhat"]
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
-# HTTP + WebSocket (axum's ws extractor rides on tokio-tungstenite).
-# Swap to fastwebsockets + hyper later if raw throughput becomes the priority.
-axum = { version = "0.8", features = ["ws"] }
+# HTTP REST router (WebSockets run on the custom per-core mio transport).
+axum = { version = "0.8" }
 # Zero-copy byte buffers for the lean per-core transport frame codec
 bytes = "1"
 # Hand-written epoll event loop for the SP9 per-core transport (non-blocking sockets).
@@ -81,11 +80,8 @@ dhat = { version = "0.3", optional = true }
 socket2 = { version = "0.6.5", features = ["all"] }
 # Pin each per-core worker thread to a CPU (SP9 multi-worker core affinity).
 core_affinity = "0.8"
-# Parallelize the per-subscriber broadcast enqueue across a work-stealing pool
-# (SP9 fan-out): the single-threaded mailbox.send loop caps large-channel fan-out.
-rayon = "1"
 # SQL app store backend (sqlx Any driver: SQLite now, MySQL/Postgres later by DSN)
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "sqlite", "mysql", "postgres", "macros", "tls-rustls-ring"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "sqlite", "mysql", "postgres", "tls-rustls-ring"] }
 # Two-tier app-manager cache: bounded in-process L1 with async single-flight + TTL.
 moka = { version = "0.12", features = ["future", "sync"] }
 # MongoDB app store backend (rustls, no OpenSSL; bson-2 + compat markers required by 3.x)
@@ -130,4 +126,5 @@ codegen-units = 1
 strip = true
 
 [workspace]
-members = ["load"]
+members = ["load", "xtask"]
+default-members = [".", "load"]

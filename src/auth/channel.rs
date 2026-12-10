@@ -1,17 +1,11 @@
-//! Verify the `key:signature` auth token a client sends to join a private or
-//! presence channel. Verified against the Pusher auth reference.
-
 use crate::auth::signature::{channel_signature, constant_time_eq};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ChannelAuthError {
-    /// Token not in "key:signature" form.
     #[error("Bad auth token")]
     Malformed,
-    /// Token's key is not this app's key.
     #[error("Auth key mismatch")]
     KeyMismatch,
-    /// Signature does not match.
     #[error("Invalid signature")]
     BadSignature,
 }
@@ -26,9 +20,6 @@ impl ChannelAuthError {
     }
 }
 
-/// Verify `token` ("<app_key>:<hex_signature>") for `channel`. For presence
-/// channels pass the raw `channel_data` JSON string the client sent (it is part
-/// of the signed message); pass `None` for private channels.
 pub fn verify(
     app_key: &str,
     app_secret: &str,

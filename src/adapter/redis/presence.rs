@@ -1,7 +1,3 @@
-//! Cross-node presence operations: the atomic join/leave refcount and the cluster
-//! roster read. All return `anyhow::Result`; callers fall back to the node-local
-//! adapter on error.
-
 use super::client;
 use super::client::Scripts;
 use super::envelope::{Envelope, EnvelopeKind};
@@ -16,8 +12,6 @@ use fred::interfaces::HashesInterface;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-/// Run PRESENCE_JOIN under `max_members` and read the cluster roster. `Ok(None)` means the
-/// cluster-wide distinct-user cap rejected the join and nothing was written.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn join(
     scripts: &Scripts,
@@ -53,7 +47,6 @@ pub(super) async fn join(
     Ok(Some((conn == 1, roster)))
 }
 
-/// Run PRESENCE_LEAVE. Returns `last_for_user`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn leave(
     scripts: &Scripts,
@@ -82,12 +75,10 @@ pub(super) async fn leave(
     Ok(conn == 0)
 }
 
-/// Presence channels are exactly `presence-*` (cache or not).
 pub(super) fn is_presence(channel: &str) -> bool {
     channel.starts_with("presence-")
 }
 
-/// Cluster roster as `Vec<PresenceMember>` (sorted by user_id) — for `presence_members`.
 pub(super) async fn members(
     pool: &Pool,
     keys: &Keys,
@@ -106,7 +97,6 @@ pub(super) async fn members(
     Ok(members)
 }
 
-/// Cluster distinct-user count = `HLEN presusers`.
 pub(super) async fn user_count(
     pool: &Pool,
     keys: &Keys,
@@ -117,13 +107,6 @@ pub(super) async fn user_count(
     Ok(n.max(0) as usize)
 }
 
-/// Sweeper crash-time reap of ONE stale presence member token — the atomic CAS
-/// (the member analog of the vacate CAS `VACATE_LUA` in `client.rs`). One
-/// `REAP_MEMBER_LUA` invocation resolves the token to its user, decrements the
-/// user's cluster refcount (or removes the user on the 1→0 edge), and returns the
-/// CAS verdict: `won == 1` iff THIS call took the refcount to EXACTLY 0 — the
-/// single cluster-wide `member_removed` emission right. Best-effort: logs +
-/// returns on any Redis error, never panics.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn reap_member(
     scripts: &Scripts,
@@ -165,10 +148,6 @@ pub(super) async fn reap_member(
     .await;
 }
 
-/// Announce the users a won `VACATE_LUA` drained from the roster of a channel that
-/// has just become unreachable — the compensating `member_removed` for members whose
-/// node died holding them, which no live leave and no per-token reap can still emit.
-/// Emitted before the caller's `channel_vacated`, preserving the documented order.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn emit_drained_members(
     pool: &Pool,
@@ -185,18 +164,8 @@ pub(super) async fn emit_drained_members(
     }
 }
 
-/// Envelope publisher for an emission that belongs to no surviving node. Node ids are
-/// UUIDs, so no live node's receive loop can mistake this for its own echo and drop it.
 const NO_ORIGIN_NODE: &str = "";
 
-/// Broadcast one `member_removed` cluster-wide on the channel's msg pub/sub, plus its
-/// webhook. The sweeper delivers to no local socket itself, and the token it reaps may
-/// carry its OWN node id (its stamps went stale while it kept sweeping), so the envelope
-/// is stamped [`NO_ORIGIN_NODE`] — a node that dropped this as a self-echo would starve
-/// its own clients of the removal every other node delivered.
-/// `compat` is the cluster-wide `PYLON_CLUSTER_ENVELOPE_COMPAT` setting: with compat
-/// off the envelope omits the legacy `event` member and `frame_b64` is the sole
-/// carrier. One frame is shared cluster-wide, so it encodes at `ACTIVE_VERSIONS[0]`.
 #[allow(clippy::too_many_arguments)]
 async fn emit_member_removed(
     pool: &Pool,
@@ -238,7 +207,6 @@ async fn emit_member_removed(
     });
 }
 
-/// Cluster roster from `presinfo`: sorted ids, id→user_info hash, distinct count.
 pub(super) async fn roster(
     pool: &Pool,
     keys: &Keys,

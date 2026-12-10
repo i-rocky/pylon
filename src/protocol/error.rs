@@ -1,7 +1,3 @@
-//! Pusher connection error / close codes (see protocol spec §error codes).
-
-/// A `pusher:error` payload. Note: unlike most frames, its `data` is encoded as
-/// a plain JSON object, not a double-encoded string (handled by the v7 codec).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PusherError {
     pub code: u16,
@@ -18,18 +14,12 @@ impl PusherError {
     pub fn app_not_found() -> Self {
         Self::new(4001, "Could not find app by key")
     }
-    /// Found-but-disabled app. The Pusher protocol doc's close-code table
-    /// assigns 4003 to exactly this trigger; the text is the doc's row label.
-    /// https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol/
     pub fn app_disabled() -> Self {
         Self::new(4003, "Application disabled")
     }
     pub fn over_capacity() -> Self {
         Self::new(4004, "App connection limit reached")
     }
-    /// Malformed connection path (not the `/app/{key}` shape, e.g. an empty
-    /// key). Kept distinct from 4001, which is reserved for a well-formed path
-    /// whose app key is unknown.
     pub fn path_not_found() -> Self {
         Self::new(4005, "Path not found")
     }
@@ -45,15 +35,9 @@ impl PusherError {
     pub fn server_over_capacity() -> Self {
         Self::new(4100, "Server is over capacity")
     }
-    /// Transient: app store unreachable. Client reconnects after backoff (41xx range).
     pub fn backend_unavailable() -> Self {
         Self::new(4103, "application store temporarily unavailable")
     }
-    /// Max connection lifetime reached. Pusher closes connections that have
-    /// been established too long (currently 24h) with **4202** — the
-    /// "Closed after inactivity" close code in the reconnect-immediately band
-    /// (4200-4299). Message text is the exact close-code name from the Pusher
-    /// protocol page: https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol/
     pub fn max_lifetime() -> Self {
         Self::new(4202, "Closed after inactivity")
     }

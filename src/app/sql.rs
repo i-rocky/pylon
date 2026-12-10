@@ -21,14 +21,12 @@ impl Dialect {
             Dialect::Sqlite
         }
     }
-    /// `key` is reserved in MySQL (needs backticks); non-reserved in SQLite/Postgres.
     fn key_ident(&self) -> &'static str {
         match self {
             Dialect::MySql => "`key`",
             _ => "key",
         }
     }
-    /// Bind-parameter placeholder for the single lookup value. Postgres uses $N.
     fn placeholder(&self) -> &'static str {
         match self {
             Dialect::Postgres => "$1",
@@ -37,8 +35,6 @@ impl Dialect {
     }
 }
 
-/// App store backed by a SQL database via sqlx `Any` (SQLite now; MySQL/Postgres
-/// added later by enabling their sqlx features — same code, DSN-selected).
 #[derive(Debug)]
 pub struct SqlAppManager {
     pub(crate) pool: AnyPool,
@@ -48,7 +44,6 @@ pub struct SqlAppManager {
 
 const RATE_LIMIT_COLUMNS: &str = "max_backend_events_per_second, max_read_requests_per_second";
 
-/// Typed column for app lookup to prevent SQL injection via caller-controlled column names.
 enum LookupCol {
     Id,
     Key,
@@ -60,6 +55,7 @@ impl SqlAppManager {
         let dialect = Dialect::from_dsn(dsn);
         let pool = AnyPoolOptions::new()
             .max_connections(8)
+            .acquire_timeout(std::time::Duration::from_secs(10))
             .connect(dsn)
             .await?;
         let rate_limit_columns = probe_rate_limit_columns(&pool).await?;
@@ -84,9 +80,6 @@ impl SqlAppManager {
         )
     }
 
-    /// Fetch the row by id/key WITHOUT filtering `enabled` in the WHERE, so a
-    /// found-but-disabled row maps to `AppLookup::Disabled` (REST 403) rather
-    /// than being erased into `NotFound` (REST 401). R1.
     async fn fetch(&self, col: LookupCol, val: &str) -> Result<AppLookup, AppLookupError> {
         let where_col = match col {
             LookupCol::Id => "id",
@@ -98,9 +91,6 @@ impl SqlAppManager {
             where_col,
             self.dialect.placeholder()
         );
-        // Every fragment above is a literal picked by the closed `Dialect` and
-        // `LookupCol` enums; `val` is the only caller-controlled input and it is
-        // bound, never interpolated. Keep it that way or drop the assertion.
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(val)
             .fetch_optional(&self.pool)
@@ -143,8 +133,6 @@ fn get_bool(r: &AnyRow, col: &str) -> Result<bool, AppLookupError> {
         .map_err(|e| AppLookupError::Decode(format!("{col}: {e}")))
 }
 
-/// Read a column that may come back as `String` (SQLite/Postgres VARCHAR) or
-/// `Vec<u8>` (MySQL TEXT mapped to BLOB by sqlx Any) — both cases valid UTF-8.
 fn get_text(r: &AnyRow, col: &str) -> Result<String, AppLookupError> {
     if let Ok(s) = r.try_get::<String, _>(col) {
         return Ok(s);
@@ -181,7 +169,11 @@ fn row_to_app(r: &AnyRow, rate_limit_columns: bool) -> Result<App, AppLookupErro
         key: r.try_get("key").map_err(dec)?,
         secret: r.try_get("secret").map_err(dec)?,
         client_messages_enabled: get_bool(r, "client_messages_enabled")?,
-        capacity: r.try_get::<i64, _>("capacity").map_err(dec)? as u32,
+        capacity: {
+            let n = r.try_get::<i64, _>("capacity").map_err(dec)?;
+            u32::try_from(n)
+                .map_err(|_| AppLookupError::Decode(format!("capacity out of u32 range: {n}")))?
+        },
         max_backend_events_per_second: if rate_limit_columns {
             get_opt_u32(r, "max_backend_events_per_second")?
         } else {

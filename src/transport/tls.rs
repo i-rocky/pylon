@@ -1,15 +1,3 @@
-//! rustls `ServerConfig` loader for native TLS support (Part A foundation).
-//!
-//! This module is the **only** place in pylon that builds a rustls `ServerConfig`.
-//! It exposes two public entry points:
-//!
-//! - [`load_server_config`]: build an `Arc<rustls::ServerConfig>` from PEM files.
-//! - [`resolve_tls`]: the high-level helper that interprets the three config knobs
-//!   (`tls_cert_path`, `tls_key_path`, `tls_ca_path`) and either returns a ready
-//!   `ServerConfig`, plain-mode `None`, or a fatal `Err` on misconfiguration.
-//! - [`install_crypto_provider`]: pylon's one rustls backend, for any process
-//!   that reaches rustls without going through `load_server_config`.
-
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
@@ -17,39 +5,18 @@ use rustls::ServerConfig as RustlsServerConfig;
 use rustls_pki_types::pem::{Error as PemError, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
-/// Install `ring` as this process's rustls `CryptoProvider`, pylon's one TLS
-/// backend. Idempotent — a provider installed earlier keeps its place.
-///
-/// rustls 0.23 needs a process-global provider before a `ServerConfig` is built,
-/// and reqwest (`rustls-no-provider`) reads the same slot and PANICS when it is
-/// empty. Anything that reaches rustls without going through
-/// [`load_server_config`] — a reqwest client, an embedder, a test harness — must
-/// call this first.
+#[allow(deprecated)]
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// Build a `rustls::ServerConfig` from PEM cert chain + private key files.
-///
-/// - `cert_path`: path to a PEM file containing one or more certificates
-///   (the leaf cert first, intermediates after — the usual chain ordering).
-/// - `key_path`: path to a PEM file containing a PKCS#8, PKCS#1 RSA, or
-///   SEC1 EC private key.
-/// - `ca_path`: when `Some`, load the CA cert(s) from that PEM file and
-///   require + verify client certificates (mTLS) using
-///   [`rustls::server::WebPkiClientVerifier`].
-///
-/// Returns a clear, user-readable `Err` on any failure (missing file, permission
-/// error, malformed PEM, no private key found, empty CA bundle, etc.). Never panics.
 pub fn load_server_config(
     cert_path: &str,
     key_path: &str,
     ca_path: Option<&str>,
 ) -> anyhow::Result<Arc<RustlsServerConfig>> {
-    // ── 1. Ensure a CryptoProvider is installed ──────────────────────────────
     install_crypto_provider();
 
-    // ── 2. Load the certificate chain ────────────────────────────────────────
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
         .with_context(|| format!("PYLON_TLS_CERT: cannot open certificate file '{cert_path}'"))?
         .collect::<Result<Vec<_>, _>>()
@@ -62,7 +29,6 @@ pub fn load_server_config(
         ));
     }
 
-    // ── 3. Load the private key ───────────────────────────────────────────────
     let key: PrivateKeyDer<'static> = match PrivateKeyDer::from_pem_file(key_path) {
         Ok(key) => key,
         Err(PemError::Io(_)) => {
@@ -82,9 +48,7 @@ pub fn load_server_config(
         }
     };
 
-    // ── 4. mTLS path: require + verify client certificates ───────────────────
     if let Some(ca) = ca_path {
-        // 4a. Load CA cert(s) into a RootCertStore.
         let mut roots = rustls::RootCertStore::empty();
         let mut added = 0usize;
         for cert_result in CertificateDer::pem_file_iter(ca)
@@ -102,15 +66,10 @@ pub fn load_server_config(
             return Err(anyhow!("PYLON_TLS_CA: no CA certificates found in '{ca}'"));
         }
 
-        // 4b. Build a WebPkiClientVerifier that REQUIRES a valid client cert.
-        //     `builder(roots)` uses the process-default CryptoProvider (ring,
-        //     installed above). The `std` feature (already enabled) is sufficient —
-        //     no extra rustls feature flag is needed for WebPkiClientVerifier.
         let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
             .build()
             .map_err(|e| anyhow!("PYLON_TLS_CA: failed to build client-cert verifier: {e}"))?;
 
-        // 4c. Build the ServerConfig with mTLS client-cert verification.
         let config = RustlsServerConfig::builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
@@ -124,7 +83,6 @@ pub fn load_server_config(
         return Ok(Arc::new(config));
     }
 
-    // ── 5. Build the ServerConfig (no client auth) ────────────────────────────
     let config = RustlsServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -135,17 +93,6 @@ pub fn load_server_config(
     Ok(Arc::new(config))
 }
 
-/// Resolve the optional TLS configuration from the three `ServerConfig` knobs.
-///
-/// | `tls_cert_path` | `tls_key_path` | result                         |
-/// |-----------------|----------------|-------------------------------|
-/// | `Some`          | `Some`         | `Ok(Some(Arc<ServerConfig>))` |
-/// | `None`          | `None`         | `Ok(None)` (plain mode)        |
-/// | one set, other not | —           | `Err(…)` (fatal misconfig)     |
-///
-/// When `tls_ca_path` is `Some` the mTLS path is requested; a
-/// `WebPkiClientVerifier` is built and the resulting `ServerConfig` requires
-/// a valid client certificate on every connection.
 pub fn resolve_tls(
     cert_path: &Option<String>,
     key_path: &Option<String>,
@@ -156,7 +103,15 @@ pub fn resolve_tls(
             let cfg = load_server_config(cert, key, ca_path.as_deref())?;
             Ok(Some(cfg))
         }
-        (None, None) => Ok(None),
+        (None, None) => {
+            if ca_path.is_some() {
+                return Err(anyhow!(
+                    "PYLON_TLS_CA is set but PYLON_TLS_CERT and PYLON_TLS_KEY are missing. \
+                     Set cert and key together with CA to enable mTLS, or unset PYLON_TLS_CA for plain mode."
+                ));
+            }
+            Ok(None)
+        }
         (Some(_), None) => Err(anyhow!(
             "PYLON_TLS_CERT is set but PYLON_TLS_KEY is missing. \
              Both must be set together to enable TLS, or neither to use plain mode."
@@ -167,10 +122,6 @@ pub fn resolve_tls(
         )),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

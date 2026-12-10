@@ -1,16 +1,8 @@
-//! Process-global per-app connection index, maintained beside `conn_counts`
-//! (insert on establish, remove on close), mirroring `UserRegistry`. Needed
-//! because enumerating via the channel registry would MISS idle (connected-but-
-//! unsubscribed) connections, and `purge_app` eviction must be complete.
-
 use crate::connection::handle::ConnectionHandle;
 use crate::protocol::socket_id::SocketId;
 use dashmap::DashMap;
 use std::collections::HashMap;
 
-/// `app_id -> { socket_id -> handle }`. One entry per app that has >= 1 live
-/// connection on this process; the entry is removed when its last socket leaves
-/// (`remove_if(empty)`), exactly like `UserRegistry` and `channel::Registry`.
 #[derive(Default)]
 pub struct AppRegistry {
     apps: DashMap<String, HashMap<SocketId, ConnectionHandle>>,
@@ -21,7 +13,6 @@ impl AppRegistry {
         Self::default()
     }
 
-    /// Register a live connection under its app. Called once at session establish.
     pub fn insert(&self, app_id: &str, handle: ConnectionHandle) {
         self.apps
             .entry(app_id.to_string())
@@ -29,9 +20,6 @@ impl AppRegistry {
             .insert(handle.socket_id, handle);
     }
 
-    /// Drop one socket from its app. If that empties the app's set, remove the app
-    /// entry (re-checked under the shard lock via `remove_if`, so a concurrent
-    /// `insert` that repopulated the set is not clobbered). Called once at close.
     pub fn remove(&self, app_id: &str, socket_id: &SocketId) {
         {
             let Some(mut set) = self.apps.get_mut(app_id) else {
@@ -42,8 +30,6 @@ impl AppRegistry {
         self.apps.remove_if(app_id, |_, set| set.is_empty());
     }
 
-    /// Remove the WHOLE app entry and return its handles (for `purge_app`). The
-    /// entry is gone after this call, so a concurrent connect re-creates it fresh.
     pub fn drain_app(&self, app_id: &str) -> Vec<ConnectionHandle> {
         self.apps
             .remove(app_id)
@@ -51,7 +37,6 @@ impl AppRegistry {
             .unwrap_or_default()
     }
 
-    /// Snapshot of the distinct app ids with >= 1 live connection (for the sweep).
     pub fn connected_app_ids(&self) -> Vec<String> {
         self.apps.iter().map(|e| e.key().clone()).collect()
     }

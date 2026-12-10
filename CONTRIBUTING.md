@@ -34,7 +34,7 @@ that need no infrastructure at all. If you don't have all four services below ru
 the infrastructure-free subset instead:
 
 ```sh
-scripts/test-no-infra.sh
+cargo xtask test-no-infra
 ```
 
 The script is the single source for this command: CI's `check` job (services
@@ -78,7 +78,7 @@ schema, and isolates its rows with a UUID prefix, so it's safe to point at a sha
   `docker run --rm -v "$PWD:/repo" -w /repo rust:1.98.1-alpine3.24 sh -c 'apk add --no-cache build-base musl-dev perl git && cargo install cargo-deny --locked --version 0.20.2 && cargo deny check'`.
   A new dependency whose licence is not already on the allowlist fails this gate — add the
   identifier the failure names, and nothing else.
-- **Helm chart:** CI runs `deploy/helm/pylon/tests/render.sh` on every pull request — it lints the
+- **Helm chart:** CI runs `cargo xtask helm-test` on every pull request — it lints the
   chart and asserts that the default render carries the Secret and the PodDisruptionBudget, that
   `existingSecret` replaces the chart-created Secret, and that no ConfigMap is rendered. Run it
   yourself from the repo root; it drives a pinned `alpine/helm` image through docker and installs

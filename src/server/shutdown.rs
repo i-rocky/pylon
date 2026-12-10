@@ -1,5 +1,3 @@
-//! Graceful-shutdown future: resolves on Ctrl-C or SIGTERM.
-
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

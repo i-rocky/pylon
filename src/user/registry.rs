@@ -1,7 +1,3 @@
-//! In-memory user/connection index behind the Adapter seam. A user is "online"
-//! while signed in on >= 1 connection. Keyed by (app_id, user_id). The Redis
-//! equivalent lives in `adapter::redis::user` behind the same Adapter methods.
-
 use crate::connection::handle::ConnectionHandle;
 use crate::protocol::socket_id::SocketId;
 use crate::user::{UserJoinOutcome, UserLeaveOutcome};
@@ -10,11 +6,8 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct UserRegistry {
-    // (app_id, user_id) -> { socket_id -> handle }
     users: DashMap<(String, String), HashMap<SocketId, ConnectionHandle>>,
-    // (app_id, watched_user_id) -> { socket_id -> watcher handle }
     watchers: DashMap<(String, String), HashMap<SocketId, ConnectionHandle>>,
-    // (app_id, socket_id) -> watched user_ids (for O(1) disconnect cleanup)
     watching: DashMap<(String, SocketId), Vec<String>>,
 }
 
@@ -44,9 +37,6 @@ impl UserRegistry {
             entry.remove(socket_id);
             entry.is_empty()
         };
-        // Only delete the (app,user) entry if it is STILL empty — a concurrent
-        // signin may have repopulated it after we dropped the guard. remove_if
-        // re-checks under the shard lock, mirroring channel::Registry.
         self.users.remove_if(&key, |_, sockets| sockets.is_empty());
         UserLeaveOutcome { last_for_user }
     }
@@ -64,11 +54,6 @@ impl UserRegistry {
             .is_some_and(|e| !e.is_empty())
     }
 
-    /// Record `watched` for this connection. Returns `(online, newly_watched)`:
-    /// `online` is the subset of `watched` that is online NODE-LOCALLY right now;
-    /// `newly_watched` is the subset whose LOCAL watcher set went 0→1 here (this node
-    /// gained its first watcher of that user), which the cross-node adapter uses to
-    /// drive the per-user `watch` Redis-subscription lifecycle.
     pub fn watch(
         &self,
         app: &str,
@@ -76,16 +61,18 @@ impl UserRegistry {
         watched: Vec<String>,
     ) -> (Vec<String>, Vec<String>) {
         let sock = handle.socket_id;
-        // Idempotent: drop any prior watch state for this connection before
-        // recording the new one, so a re-watch can't leak stale `watchers` entries.
         self.unwatch(app, &sock);
+        let mut seen = std::collections::HashSet::with_capacity(watched.len());
+        let watched: Vec<String> = watched
+            .into_iter()
+            .filter(|w| seen.insert(w.clone()))
+            .collect();
         let mut newly_watched = Vec::new();
         for w in &watched {
             let mut entry = self
                 .watchers
                 .entry((app.to_string(), w.clone()))
                 .or_default();
-            // 0→1 LOCAL watcher edge for this user on this node.
             if entry.is_empty() {
                 newly_watched.push(w.clone());
             }
@@ -100,9 +87,6 @@ impl UserRegistry {
         (online, newly_watched)
     }
 
-    /// Drop this connection's watch state. Returns the users whose LOCAL watcher set
-    /// dropped to empty here (1→0 on this node) — the cross-node adapter uses these to
-    /// UNSUBSCRIBE the per-user `watch` Redis channel.
     pub fn unwatch(&self, app: &str, socket_id: &SocketId) -> Vec<String> {
         let Some((_, watched)) = self.watching.remove(&(app.to_string(), *socket_id)) else {
             return Vec::new();
@@ -110,18 +94,12 @@ impl UserRegistry {
         let mut now_empty = Vec::new();
         for w in watched {
             let key = (app.to_string(), w.clone());
-            // Drop the get_mut guard before the conditional remove (deadlock avoidance),
-            // and use remove_if so a concurrent watch that repopulated the set is not
-            // clobbered — same pattern as signout / channel::Registry.
             {
                 let Some(mut set) = self.watchers.get_mut(&key) else {
                     continue;
                 };
                 set.remove(socket_id);
             }
-            // 1→0 LOCAL watcher edge: report the user only if the set is now empty AND
-            // we actually remove it (remove_if re-checks under the shard lock, so a
-            // concurrent watch that repopulated the set is not reported as emptied).
             if self
                 .watchers
                 .remove_if(&key, |_, set| set.is_empty())
@@ -140,10 +118,6 @@ impl UserRegistry {
             .unwrap_or_default()
     }
 
-    /// All local signed-in bindings grouped per `(app, user_id)`: one entry per
-    /// user carrying that user's signed-in socket ids — for the membership
-    /// heartbeat's user-binding refresh, which batches ONE multi-field HSET per
-    /// `usr` hash per tick (the key Strings clone once per user, not per socket).
     pub fn local_bindings(&self) -> Vec<((String, String), Vec<SocketId>)> {
         self.users
             .iter()

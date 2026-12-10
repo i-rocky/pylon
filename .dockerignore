@@ -42,6 +42,3 @@ deploy/
 
 # Test data / fixtures (if any)
 tests/fixtures/
-
-# Scripts (runtime binary only)
-scripts/

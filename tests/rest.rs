@@ -2663,9 +2663,9 @@ async fn rest_trigger_info_user_count_on_presence_channel() {
     );
 }
 
-/// `#server-to-user-` with an EMPTY user id names nobody. It is answered 200
-/// (the request itself is well-formed) but must deliver to no one — proven by a
-/// later publish being the first frame the subscriber sees.
+/// `#server-to-user-` with an EMPTY user id is malformed and rejected with 400
+/// (delivering to no one — proven by a later publish being the first frame the
+/// subscriber sees).
 #[tokio::test]
 async fn rest_server_to_user_trigger_with_empty_user_id_delivers_nothing() {
     let addr = spawn().await;
@@ -2677,8 +2677,8 @@ async fn rest_server_to_user_trigger_with_empty_user_id_delivers_nothing() {
     let resp = post_signed(addr, "/apps/app1/events", body).await;
     assert_eq!(
         resp.status(),
-        200,
-        "the request is well-formed; only its destination is empty"
+        400,
+        "an empty `#server-to-user-` destination must be rejected with 400"
     );
 
     let ok = json!({"name":"after","data":"3","channels":["room-ok"]}).to_string();

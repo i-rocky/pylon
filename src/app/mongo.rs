@@ -2,8 +2,6 @@ use super::{App, AppLookup, AppLookupError, AppManager};
 use mongodb::{bson::doc, Client, Collection};
 use std::sync::Arc;
 
-/// App store backed by MongoDB. The connection URI must include a database name
-/// (e.g. `mongodb://host:port/dbname`). Reads the `apps` collection.
 #[derive(Clone)]
 pub struct MongoAppManager {
     db: mongodb::Database,
@@ -12,7 +10,15 @@ pub struct MongoAppManager {
 
 impl MongoAppManager {
     pub async fn connect(uri: &str) -> anyhow::Result<Self> {
-        let client = Client::with_uri_str(uri).await?;
+        let mut opts = mongodb::options::ClientOptions::parse(uri).await?;
+        let timeout = std::time::Duration::from_secs(10);
+        if opts.connect_timeout.is_none() {
+            opts.connect_timeout = Some(timeout);
+        }
+        if opts.server_selection_timeout.is_none() {
+            opts.server_selection_timeout = Some(timeout);
+        }
+        let client = Client::with_options(opts)?;
         let db = client.default_database().ok_or_else(|| {
             anyhow::anyhow!("mongo URI must include a database name (mongodb://host/dbname)")
         })?;
@@ -22,9 +28,6 @@ impl MongoAppManager {
         })
     }
 
-    /// Find by field WITHOUT an `enabled: true` filter, so a found-but-disabled
-    /// document maps to `AppLookup::Disabled` (REST 403) rather than being
-    /// erased into `NotFound` (REST 401). R1.
     async fn find(&self, field: &str, val: &str) -> Result<AppLookup, AppLookupError> {
         let filter = doc! { field: val };
         match self

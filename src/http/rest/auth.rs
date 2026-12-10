@@ -1,12 +1,9 @@
-//! Resolve the app from the path `app_id` and verify the signed request.
-
 use crate::app::{App, AppLookup};
 use crate::http::error::RestError;
 use crate::server::router::AppState;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Current unix time in seconds.
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

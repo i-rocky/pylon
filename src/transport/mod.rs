@@ -1,15 +1,3 @@
-//! Lean per-core WebSocket transport (SP9).
-//!
-//! This module owns the raw RFC 6455 frame layer for the new per-connection
-//! transport. Unlike `tokio-tungstenite`, it does **not** eagerly allocate a
-//! large (128 KiB) read buffer per connection: framing operates over a
-//! caller-owned [`bytes::BytesMut`] that grows lazily, and parsed payloads are
-//! cheap `Bytes` slices into that buffer.
-//!
-//! [`frame`] is the RFC 6455 codec; [`conn`] is the per-connection state +
-//! non-blocking read/write that the worker event loop drives. The event loop
-//! itself is [`worker`] (driven by [`run_percore`]).
-
 pub mod conn;
 pub mod fanout;
 pub mod frame;
@@ -35,24 +23,15 @@ use worker::{BroadcastWiring, DispatchEnv, Mode, WorkerConfig};
 
 pub use rest::RestConn;
 
-/// Process-global registry of live per-core worker metrics. Filled unconditionally
-/// by [`run_percore`] at startup so the `/metrics` handler can read it in production.
 static PERCORE_REGISTRY: std::sync::OnceLock<std::sync::Mutex<PercoreRegistry>> =
     std::sync::OnceLock::new();
 
-/// Internal registry holding shared atomics for every per-core worker.
 struct PercoreRegistry {
     inflight_slots: Vec<Arc<AtomicU64>>,
-    /// Worker slot arcs retained to read `.dropped` (a plain `AtomicU64` embedded
-    /// in the slot struct, owned by the `Arc`). `Empty` when `local` is `None`.
     worker_slots: Vec<Arc<fanout::WorkerSlot>>,
-    /// Per-worker cumulative accepted-connections counter (B1).
     accepted_slots: Vec<Arc<AtomicU64>>,
-    /// Per-worker cumulative CoDel-dropped-frames counter (B1).
     codel_dropped_slots: Vec<Arc<AtomicU64>>,
-    /// Per-worker cumulative drop-head-evicted-frames counter (G8).
     drophead_dropped_slots: Vec<Arc<AtomicU64>>,
-    /// Task 4: per-worker cumulative mailbox-full-drop counter.
     mailbox_dropped_slots: Vec<Arc<AtomicU64>>,
     frame_limited_slots: Vec<Arc<AtomicU64>>,
     accept_limited_slots: Vec<Arc<AtomicU64>>,
@@ -61,39 +40,23 @@ struct PercoreRegistry {
     worker_budget_bytes: u64,
 }
 
-/// Snapshot of per-core worker metrics for the `/metrics` handler.
 pub struct PercoreMetricsSnapshot {
-    /// Per-worker inflight bytes (one entry per worker, in order).
     pub inflight: Vec<u64>,
-    /// Per-worker broadcast drop count (cumulative counter, one per worker).
     pub dropped: Vec<u64>,
-    /// Per-worker cumulative accepted-connections count (B1).
     pub accepted: Vec<u64>,
-    /// Per-worker cumulative CoDel-dropped-frames count (B1).
     pub codel_dropped: Vec<u64>,
-    /// Per-worker cumulative drop-head-evicted-frames count (G8). Distinct from
-    /// CoDel: these frames were evicted at ENQUEUE time (oldest dropped so a new
-    /// frame fits the per-connection byte cap), not at dequeue for staleness.
     pub drophead_dropped: Vec<u64>,
-    /// Task 4: per-worker cumulative mailbox-full-drop count.
     pub mailbox_dropped: Vec<u64>,
     pub frame_limited: Vec<u64>,
     pub accept_limited: Vec<u64>,
     pub handshake_timeout: Vec<u64>,
-    /// Sum of all workers' inflight bytes.
     pub inflight_total: u64,
-    /// Budget factor as a fraction (×1000 fixed-point → 0.0–1.0).
     pub budget_factor: f64,
-    /// Per-worker memory budget in bytes.
     pub worker_budget_bytes: u64,
 }
 
-/// Snapshot the current per-core worker metrics. Returns `None` if no percore
-/// fleet has been started (e.g. REST-only test environments).
 pub fn percore_metrics_snapshot() -> Option<PercoreMetricsSnapshot> {
     use std::sync::atomic::Ordering;
-    // Recover from a poisoned lock instead of panicking: the `/metrics` handler must
-    // never fail, and the registry is only ever held for trivial atomic reads.
     let guard = PERCORE_REGISTRY
         .get()?
         .lock()
@@ -162,8 +125,6 @@ pub fn percore_metrics_snapshot() -> Option<PercoreMetricsSnapshot> {
     })
 }
 
-/// Test hook (SP10): total bytes queued across ALL per-core workers. Returns 0
-/// before any percore server has installed its slots.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn percore_total_inflight_bytes() -> u64 {
     percore_metrics_snapshot()
@@ -171,13 +132,6 @@ pub fn percore_total_inflight_bytes() -> u64 {
         .unwrap_or(0)
 }
 
-/// Lock the process-global percore metrics registry for the startup write in
-/// [`run_percore`], recovering from a poisoned lock instead of panicking (G9):
-/// a previous holder's panic leaves the data structurally valid (Vecs of
-/// atomics — at worst stale), registry writes don't need poisoning semantics,
-/// and startup must not die on a metrics registry. Mirrors the recovery in
-/// [`percore_metrics_snapshot`]. The `get_or_init` body is transient (an empty
-/// registry): the very first caller overwrites every field right after.
 fn lock_percore_registry_for_write() -> std::sync::MutexGuard<'static, PercoreRegistry> {
     PERCORE_REGISTRY
         .get_or_init(|| {
@@ -235,72 +189,23 @@ pub fn run_percore(
     apps: Arc<dyn AppManager>,
     adapter: Arc<dyn Adapter>,
     conn_counts: Arc<DashMap<String, Arc<AtomicUsize>>>,
-    // Per-app connection index shared with `LocalAdapter::purge_app`. Created once
-    // in `main.rs` (like `conn_counts`) and stamped into the `DispatchEnv`.
     app_registry: Arc<AppRegistry>,
-    // Node-level live connection counter, shared across all of this node's workers
-    // for the connection-ceiling check. Created once in `main.rs` alongside
-    // `conn_counts` and injected here so tests can supply an independent counter.
     node_conns: Arc<AtomicUsize>,
     webhooks: WebhookHandle,
     rest_handoff: Option<UnboundedSender<RestConn>>,
     shutdown: Arc<AtomicBool>,
-    // The CONCRETE local adapter (the same instance wrapped in `adapter` above)
-    // when the per-core sharded fan-out applies. `Some` ⇒ install the broadcast
-    // sink and give each worker a broadcast inbox so channel deliveries shard
-    // across workers.
-    //
-    // X2 — latent trap: `None` does more than skip the sink (broadcasts then
-    // fall back to the legacy registry mailbox path): the shared saturation
-    // flag below is DERIVED from `local`, so `None` also disables the SP10
-    // admission gates — the WS client-event ingress drop never fires and the
-    // REST `AppState` gets no flag (its 503 gate becomes a no-op). Both
-    // production paths in `main.rs` (standalone local AND clustered
-    // redis+percore) pass `Some(local)`; `None` is a tests-only wiring.
     local: Option<Arc<LocalAdapter>>,
-    // SP11 §3.6: clustering toggle for this node. `true` ⇒ a clustered percore
-    // node whose workers defer the single-emit cluster edges to the bridge (the
-    // connection handler suppresses its node-local `subscription_count` /
-    // `channel_occupied` / `channel_vacated`); `false` ⇒ the standalone percore
-    // node keeps the node-local handler emits. Stamped onto every connection's
-    // `ConnectionContext` via the shared `DispatchEnv`.
     clustered: bool,
-    // Task 4.2 (finding D2): the node's cluster bridge handle, for CLUSTER-WIDE
-    // per-app capacity admission. `Some` only on a clustered node (the same
-    // wiring that passes `clustered = true`); `None` ⇒ the per-app `capacity`
-    // check stays purely node-local. The worker blocks on this handle — bounded
-    // by its reply timeout — ONLY for the capacity verdict at establish.
     cluster: Option<crate::cluster::bridge::ClusterHandle>,
-    // Optional rustls TLS server config. `Some` ⇒ every accepted TCP connection
-    // is wrapped with a TLS server-side handshake before the WS upgrade;
-    // `None` ⇒ plain TCP (no TLS).
     tls: Option<Arc<rustls::ServerConfig>>,
-    // Phase 7: tokio runtime handle for offloading L1-miss `by_key` lookups.
-    // The caller MUST capture `tokio::runtime::Handle::current()` BEFORE spawning
-    // the worker thread (or `spawn_blocking` body), where the runtime context is
-    // present. `run_percore` itself may run on a plain `std::thread` where
-    // `Handle::try_current()` returns `Err`.
     runtime: tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let addr: std::net::SocketAddr = format!("{}:{}", config.bind, config.port)
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
-    // SP10: the shared saturation flag the WS client-event ingress drop reads. It
-    // lives on the `LocalAdapter` (so the REST `AppState` and the sink share the
-    // SAME bit); `None` only when `local` is `None` — a tests-only wiring (both
-    // production paths pass a concrete `LocalAdapter`), in which case the WS
-    // ingress drop never fires.
     let saturated_flag = local.as_ref().map(|l| l.saturation_flag());
 
-    // SP10 self-sizing: worker count (explicit or `available_parallelism`), the
-    // total memory budget (explicit/fraction override or the `max(1.5 GiB, 7%)`,
-    // capped at 50% of the envelope, reserve formula over the effective —
-    // cgroup-aware — envelope), each worker's budget slice, and the
-    // per-connection out-queue cap clamped to the configured [min, max] window.
-    // `per_conn_cap` becomes each `Connection`'s `high_water`, so a slow
-    // consumer's drop-head queue is sized to the host. Computed before `env` so
-    // `resolved_max_connections` can consume the budget.
     let worker_count = config.worker_count();
     let effective_mem = resources::detect_effective_mem();
     let budget = config.resolved_memory_budget(effective_mem);
@@ -320,16 +225,10 @@ pub fn run_percore(
         saturated: saturated_flag,
         clustered,
         cluster,
-        // Node ceiling: explicit override or auto-derived from memory budget.
-        // `0` = unlimited (no ceiling check).
         max_connections: config.resolved_max_connections(budget),
-        // Task 4: bounded mailbox capacity from config (default 256).
         mailbox_capacity: config.mailbox_capacity,
         runtime,
     });
-    // WS frame cap: bound a single inbound frame's payload. The configured
-    // event-payload limit is small (KiB), so use a 1 MiB frame ceiling that
-    // comfortably covers any legitimate Pusher frame while bounding abuse.
     let max_payload = config.max_event_payload_bytes.max(1 << 20);
 
     let per_worker_budget = budget / worker_count.max(1) as u64;
@@ -340,19 +239,9 @@ pub fn run_percore(
         );
     let high_water = per_conn_cap as usize;
 
-    // CPU ids to pin to. May be empty if the OS won't report them — workers then
-    // run unpinned (still fully functional, just not affinity-bound).
     let core_ids = core_affinity::get_core_ids().unwrap_or_default();
 
     if budget == 0 {
-        // A budget of 0 is read downstream as "unconfigured": `shed_band`
-        // stays pinned to `Normal` (the REST 503 admission gate, the WS
-        // client-event ingress drop, and the subscribe-time memory-pressure
-        // gate all become no-ops), and `resolved_max_connections` treats it as
-        // an unlimited connection ceiling. That's correct for a genuinely
-        // unconfigured budget, but silent for one that resolved to 0 by
-        // accident — flag it loudly rather than let it pass as the routine
-        // INFO line below.
         tracing::warn!(
             %addr,
             workers = worker_count,
@@ -372,29 +261,19 @@ pub fn run_percore(
         per_conn_cap >> 10,
     );
 
-    // Per-worker inflight-byte counters (one shared `AtomicU64` per worker). Each
-    // worker mirrors its local `inflight_bytes` into its slot every loop; the
-    // off-hot-path `percore_total_inflight_bytes()` test hook sums them.
     let inflight_slots: Vec<Arc<AtomicU64>> = (0..worker_count)
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
 
-    // B1: per-worker accepted-connections and CoDel-dropped-frames counters.
     let accepted_slots: Vec<Arc<AtomicU64>> = (0..worker_count)
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
     let codel_dropped_slots: Vec<Arc<AtomicU64>> = (0..worker_count)
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
-    // G8: per-worker drop-head-evicted-frames counters (same pattern as the
-    // CoDel slots above): each worker mirrors its local total into its slot,
-    // which `/metrics` emits as `pylon_drophead_dropped_total`.
     let drophead_dropped_slots: Vec<Arc<AtomicU64>> = (0..worker_count)
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
-    // Task 4: per-worker mailbox-full-drop counters. Each worker's counter Arc is
-    // cloned into every `Mailbox` created on that worker, so the counter tracks
-    // all mailbox drops attributable to that worker.
     let mailbox_dropped_slots: Vec<Arc<AtomicU64>> = (0..worker_count)
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
@@ -408,45 +287,26 @@ pub fn run_percore(
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
 
-    // Build the per-core sharded broadcast plumbing: one `(Sender, Receiver)`
-    // pair + `WorkerSlot` per worker. The `Sender`s live in the sink (installed
-    // on the concrete adapter BEFORE any worker spawns, so the first broadcast
-    // already routes through it); each `Receiver` + slot is handed to its worker,
-    // which fills the slot's `Waker` `OnceLock` at startup. When `local` is
-    // `None` (no concrete adapter to install on), broadcasts use the legacy
-    // mailbox path and workers get no inbox.
-    // Bounded broadcast hand-off capacity (frames) per worker (SP10): the
-    // publish→workers channel is bounded so a publish flood that outruns delivery
-    // is dropped at the hand-off rather than buffered unbounded (the SP9 hang).
     let handoff_cap = config.broadcast_handoff_cap;
 
-    // Worker slot arcs retained for the metrics registry (to read `.dropped`).
     let mut worker_slots_for_metrics: Vec<Arc<WorkerSlot>> = Vec::new();
 
     let mut wirings: Vec<Option<BroadcastWiring>> = Vec::with_capacity(worker_count);
     if let Some(local) = &local {
-        // One shared `Arc<WorkerSlot>` per worker: the sink and the worker both
-        // hold it, so the `Waker` the worker publishes into the slot at startup
-        // is immediately visible to the publisher.
         let mut slots: Vec<Arc<WorkerSlot>> = Vec::with_capacity(worker_count);
         let mut receivers = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            // Bounded hand-off: `sync_channel(cap)` → publisher `try_send` drops
-            // on full instead of growing memory without limit.
             let (tx, rx) = std::sync::mpsc::sync_channel(handoff_cap);
             slots.push(Arc::new(WorkerSlot {
                 tx,
                 waker: std::sync::OnceLock::new(),
                 dropped: AtomicU64::new(0),
                 budget_saturated: AtomicBool::new(false),
+                inbox_full: AtomicBool::new(false),
             }));
             receivers.push(rx);
         }
-        // Retain slot arcs for the metrics registry before moving them into wirings.
         worker_slots_for_metrics.extend(slots.iter().cloned());
-        // Sourced from the `LocalAdapter` so the REST `AppState`'s 503 admission
-        // check (which holds a clone via `saturation_flag()`) observes the SAME
-        // state, including every worker's own budget bit.
         let saturated = local.saturation_flag();
         let workers = Arc::new(slots.clone());
         saturated.bind_workers(workers.clone());
@@ -454,7 +314,6 @@ pub fn run_percore(
             workers,
             saturated: saturated.clone(),
         };
-        // Install BEFORE spawning workers so the very first broadcast routes here.
         local.set_broadcast_sink(sink);
         for (slot, rx) in slots.into_iter().zip(receivers) {
             wirings.push(Some(BroadcastWiring {
@@ -469,24 +328,14 @@ pub fn run_percore(
         }
     }
 
-    // SP10 §7: CoDel freshness parameters, shared by every connection on every
-    // worker (config-derived; `target_ms == 0` disables → pure drop-head).
     let codel = config.codel_params();
 
-    // SP10 §8: PSI memory-pressure backstop. A single control-plane task (NOT a
-    // worker) polls the kernel pressure file ~1 Hz and shrinks a shared
-    // `budget_factor` (×1000 fixed-point, 1000 = full) when the machine is
-    // genuinely thrashing; the workers read this factor when sizing their shed
-    // budget — the hot path NEVER reads PSI inline. Enabled when the config gate
-    // is on (default: on iff the pressure file is readable at startup) AND a tokio
-    // runtime handle is available to host the task; otherwise the factor stays
-    // pinned at 1000 (a no-op backstop).
     let budget_factor = Arc::new(AtomicU32::new(1000));
     let psi_path = resources::psi_pressure_path();
     let psi_enabled = config.psi_backstop.unwrap_or(psi_path.is_some());
     if psi_enabled {
-        if let (Some(path), Ok(handle)) = (psi_path, tokio::runtime::Handle::try_current()) {
-            handle.spawn(psi_backstop_loop(
+        if let Some(path) = psi_path {
+            env.runtime.spawn(psi_backstop_loop(
                 path,
                 config.psi_threshold,
                 budget_factor.clone(),
@@ -502,10 +351,6 @@ pub fn run_percore(
         }
     }
 
-    // Fill the global percore metrics registry. Overwrites any prior entry (safe:
-    // `get_or_init` initialises the Mutex once; subsequent runs replace the inner
-    // value so re-runs in tests see fresh slots). The lock recovers from
-    // poisoning instead of panicking — see [`lock_percore_registry_for_write`].
     {
         let mut g = lock_percore_registry_for_write();
         g.inflight_slots.clear();
@@ -542,10 +387,7 @@ pub fn run_percore(
         let cfg = WorkerConfig {
             addr,
             max_payload,
-            // Reassembled-message cap (RFC 6455 §5.4): the per-message event
-            // budget — tighter than the per-frame `max_payload` ceiling.
             max_message_bytes: config.max_event_payload_bytes,
-            // G3 (slowloris) hardening: request-head cap + handshake deadline.
             max_head_bytes: config.max_head_bytes,
             handshake_timeout_ms: config.handshake_timeout_ms,
             high_water,
@@ -592,8 +434,6 @@ pub fn run_percore(
         handles.push(handle);
     }
 
-    // Join all workers. The first fatal worker error is propagated; remaining
-    // workers are still joined so we don't leak threads on shutdown.
     let mut first_err = None;
     for handle in handles {
         match handle.join() {
@@ -616,20 +456,6 @@ pub fn run_percore(
     }
 }
 
-/// SP10 §8 PSI memory-pressure backstop control loop.
-///
-/// Polls `path` (a kernel PSI pressure file) once a second and adjusts the shared
-/// `budget_factor` (×1000 fixed-point; `1000` = full per-worker budget). When the
-/// `full avg10` pressure exceeds `threshold` the machine is genuinely thrashing —
-/// our byte estimate was too optimistic for this host — so the factor is
-/// multiplied down toward a `0.8×` floor (`800`); when pressure clears (drops
-/// below `threshold / 2`) the factor ramps back up toward `1000`. The workers
-/// read the factor (relaxed) when sizing their shed budget; this loop is the only
-/// place PSI is ever read, keeping it entirely off the hot path. Exits when
-/// `shutdown` is set.
-///
-/// `compute_factor` (below) is the pure step function so the policy is unit-tested
-/// without touching `/proc`.
 async fn psi_backstop_loop(
     path: &'static str,
     threshold: f64,
@@ -643,8 +469,6 @@ async fn psi_backstop_loop(
         if shutdown.load(Ordering::SeqCst) {
             return;
         }
-        // Read the pressure file off the hot path; a transient read failure leaves
-        // the factor unchanged (treated as "no new pressure signal").
         let pressure = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| resources::psi_full_avg10(&s));
@@ -663,20 +487,14 @@ async fn psi_backstop_loop(
     }
 }
 
-/// Pure step for the PSI budget factor (×1000 fixed-point). Above `threshold`,
-/// multiply down toward the `0.8×` (800) floor; below `threshold / 2`, ramp back
-/// up toward full (1000); in the hysteresis band, hold. Each step moves ~10%.
 fn compute_factor(current: u32, full_avg10: f64, threshold: f64) -> u32 {
     const FLOOR: u32 = 800; // 0.8×
     const CEIL: u32 = 1000; // 1.0×
     if full_avg10 > threshold {
-        // Thrashing: shrink toward the floor (factor * 9/10, clamped).
         (current * 9 / 10).max(FLOOR)
     } else if full_avg10 < threshold / 2.0 {
-        // Recovered: grow back toward full (+~10% of full, clamped).
         (current + CEIL / 10).min(CEIL)
     } else {
-        // Hysteresis band: hold steady to avoid oscillation.
         current.clamp(FLOOR, CEIL)
     }
 }
@@ -688,21 +506,17 @@ mod psi_tests {
     #[test]
     fn factor_shrinks_under_pressure_and_recovers() {
         let threshold = 15.0;
-        // Under heavy pressure the factor steps down toward the 0.8 floor.
         let f1 = compute_factor(1000, 40.0, threshold);
         assert!(
             (800..1000).contains(&f1),
             "stepped down but not below floor: {f1}"
         );
-        // Repeated pressure keeps shrinking but never past 800.
         let mut f = 1000;
         for _ in 0..20 {
             f = compute_factor(f, 40.0, threshold);
         }
         assert_eq!(f, 800, "clamps at the 0.8x floor");
-        // In the hysteresis band (between threshold/2 and threshold) it holds.
         assert_eq!(compute_factor(900, 10.0, threshold), 900);
-        // Once pressure clears (< threshold/2) it ramps back toward full.
         let up = compute_factor(800, 1.0, threshold);
         assert!(up > 800 && up <= 1000, "ramped up: {up}");
         let mut g = 800;
@@ -719,7 +533,6 @@ mod psi_loop_tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    /// A kernel PSI block whose `full avg10` is `p`.
     fn block(p: f64) -> String {
         format!(
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
@@ -727,10 +540,6 @@ mod psi_loop_tests {
         )
     }
 
-    /// Step the paused clock one poll period at a time until `pred` holds or
-    /// `max_ticks` elapse. Time is paused, so this is deterministic sequencing,
-    /// not a wall-clock wait: each sleep lets the loop's 1 Hz interval fire
-    /// exactly once.
     async fn advance_until(max_ticks: u32, mut pred: impl FnMut() -> bool) -> bool {
         for _ in 0..max_ticks {
             if pred() {
@@ -741,11 +550,6 @@ mod psi_loop_tests {
         pred()
     }
 
-    /// The backstop's whole job: walk the shared budget factor down while the
-    /// kernel reports sustained memory stalls, hold it no lower than the 0.8×
-    /// floor, and give the budget back once pressure clears. `psi_backstop_loop`
-    /// takes a `&'static str` because production passes a compile-time constant;
-    /// a test path has to be leaked to match (a few bytes, once).
     #[tokio::test(start_paused = true)]
     async fn psi_backstop_shrinks_the_budget_under_pressure_and_restores_it_when_clear() {
         let dir = tempfile::tempdir().expect("temp dir for the pressure file");
@@ -783,9 +587,6 @@ mod psi_loop_tests {
         task.await.expect("the backstop task must not panic");
     }
 
-    /// A pressure file that cannot be read is "no new signal", not "no
-    /// pressure": the factor must stay exactly where it was rather than
-    /// silently ramping the budget back up while the machine is thrashing.
     #[tokio::test(start_paused = true)]
     async fn psi_backstop_holds_the_factor_when_the_pressure_file_is_unreadable() {
         let factor = Arc::new(AtomicU32::new(880));
@@ -821,16 +622,8 @@ mod registry_tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
 
-    /// G9: a panic while holding the registry mutex must not turn every later
-    /// metrics read/write into a worker-killing panic. Both the `/metrics`
-    /// reader and the startup writer recover the (still structurally valid)
-    /// data via `into_inner`. The registry is a process-global static, so this
-    /// test poisons it for the remainder of the test binary — safe because
-    /// every lock site now recovers.
     #[test]
     fn registry_recovers_from_lock_poisoning() {
-        // Ensure the OnceLock is initialized, then poison it: panic while the
-        // write guard is held.
         drop(lock_percore_registry_for_write());
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _g = lock_percore_registry_for_write();
@@ -841,11 +634,9 @@ mod registry_tests {
             "precondition: the lock really is poisoned"
         );
 
-        // Reader recovers: the /metrics snapshot still answers (no panic).
         let snap = percore_metrics_snapshot();
         assert!(snap.is_some(), "reader recovers from a poisoned registry");
 
-        // Writer recovers: a re-run of the startup install still works.
         {
             let mut g = lock_percore_registry_for_write();
             g.inflight_slots.clear();

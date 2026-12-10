@@ -1,5 +1,3 @@
-//! `socket_id` = two random integers joined by `.` (e.g. `123.456`).
-
 use rand::RngExt;
 use std::fmt;
 
@@ -10,10 +8,8 @@ pub struct SocketId {
 }
 
 impl SocketId {
-    /// Longest `socket_id` this holds; [`Self::from_raw`] truncates past it.
     pub const CAPACITY: usize = 24;
 
-    /// Each half is drawn from `[1, 10^10)` — large enough to be unguessable.
     pub fn generate() -> Self {
         let mut rng = rand::rng();
         let a: u64 = rng.random_range(1..10_000_000_000);
@@ -25,12 +21,14 @@ impl SocketId {
         std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
     }
 
-    /// Build a `SocketId` from a client-supplied string (e.g. a REST `socket_id`).
     pub fn from_raw(raw: impl AsRef<str>) -> Self {
-        let s = raw.as_ref().as_bytes();
-        let n = s.len().min(Self::CAPACITY);
+        let raw_str = raw.as_ref();
+        let mut n = raw_str.len().min(Self::CAPACITY);
+        while n > 0 && !raw_str.is_char_boundary(n) {
+            n -= 1;
+        }
         let mut buf = [0u8; Self::CAPACITY];
-        buf[..n].copy_from_slice(&s[..n]);
+        buf[..n].copy_from_slice(&raw_str.as_bytes()[..n]);
         Self { buf, len: n as u8 }
     }
 }

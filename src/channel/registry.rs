@@ -1,6 +1,3 @@
-//! Per-(app, channel) registry over `ChannelState`. Stores mailbox handles +
-//! presence membership, never sockets. Private store behind `LocalAdapter`.
-
 use crate::channel::outcome::{ChannelSummary, SubscribeOutcome, UnsubscribeOutcome};
 use crate::channel::state::ChannelState;
 use crate::connection::handle::ConnectionHandle;
@@ -29,8 +26,6 @@ impl Registry {
         let key = (app.to_string(), channel.to_string());
         let mut state = self.channels.entry(key).or_default();
         let was_empty = state.subscription_count() == 0;
-        // `channel` (this entry's own key) is baked into the join's cached
-        // `subscription_succeeded` frame (F-5).
         let presence = state.add(channel, handle, member);
         let count = state.subscription_count();
         SubscribeOutcome {
@@ -71,12 +66,6 @@ impl Registry {
         event: &ServerEvent,
         except: Option<&SocketId>,
     ) {
-        // Snapshot the fan-out under the shard read guard, then DROP the guard
-        // before any mailbox send (finding F7): each send can contend with the
-        // receiving worker, and holding the shard across the whole send loop
-        // serialized every subscribe/unsubscribe/broadcast hashing to the same
-        // shard behind an in-flight fan-out. The snapshot is exactly the
-        // guard-time subscriber set, so delivery semantics are unchanged.
         let fanout = {
             let Some(state) = self.channels.get(&(app.to_string(), channel.to_string())) else {
                 return;
@@ -124,10 +113,6 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    /// The channel's cached `subscription_succeeded` frame — the very `Arc` a join
-    /// of the current membership generation was handed (F-5), so re-sending it to a
-    /// connection that missed its acknowledgement costs one clone. `None` for a
-    /// channel with no presence roster to describe.
     pub fn roster_frame(&self, app: &str, channel: &str) -> Option<std::sync::Arc<str>> {
         self.channels
             .get(&(app.to_string(), channel.to_string()))
@@ -135,13 +120,6 @@ impl Registry {
             .map(|s| s.cached_roster_frame(channel))
     }
 
-    /// Every local subscription grouped per `(app, channel)`: one entry per
-    /// channel carrying that channel's subscriber socket ids. Used by the Redis
-    /// adapter's membership TTL heartbeat to re-stamp each local member's
-    /// `expireAt` so live nodes never expire. Grouping (rather than one flat
-    /// `(app, channel, socket_id)` tuple per socket) lets the heartbeat batch
-    /// ONE multi-field HSET per channel hash per tick and clones the
-    /// `(app, channel)` Strings once per CHANNEL, not once per socket.
     pub fn local_members(&self) -> Vec<((String, String), Vec<SocketId>)> {
         self.channels
             .iter()
@@ -155,7 +133,6 @@ impl Registry {
             .collect()
     }
 
-    /// Number of tracked `(app, channel)` entries. Test-only.
     #[cfg(test)]
     pub fn channel_entry_count(&self) -> usize {
         self.channels.len()

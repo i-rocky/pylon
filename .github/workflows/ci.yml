@@ -101,7 +101,7 @@ jobs:
       # service containers at all to prove CONTRIBUTING.md's "no
       # infrastructure" claim rather than just assert it.
       - name: Test (unit + integration)
-        run: scripts/test-no-infra.sh
+        run: cargo xtask test-no-infra
 
       # Cross-node cluster / Redis tests (real Redis service container, random
       # key prefixes per run). The former flake sources are fixed: the vacate-CAS
@@ -153,7 +153,7 @@ jobs:
           shared-key: check
 
       - name: Test (no infrastructure)
-        run: scripts/test-no-infra.sh
+        run: cargo xtask test-no-infra
 
   # Redis failover/self-heal regression: proves cross-node delivery (A → Redis →
   # B) RESUMES after `docker restart` of the Redis container (Fred reconnects +
@@ -286,6 +286,10 @@ jobs:
         working-directory: conformance
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Unit tests
+        working-directory: conformance
+        run: cargo test --locked
+
   # Dependency audit: RUSTSEC advisories, the licence allowlist, banned
   # wildcards and the crates.io-only source policy, all from deny.toml at the
   # repo root. conformance/ is its own workspace and is not covered here, the
@@ -307,8 +311,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
       - name: Lint and render the chart
-        run: deploy/helm/pylon/tests/render.sh
+        run: cargo xtask helm-test
 
   systemd-env-example:
     name: systemd env example
@@ -316,5 +323,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
       - name: Check the env example against the reference and the parser
-        run: deploy/systemd/tests/env-example.sh
+        run: cargo xtask check-env-example

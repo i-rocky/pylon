@@ -1,85 +1,30 @@
-//! State for one `(app, channel)`: its subscribers and (for presence) the
-//! distinct-user roster with reference counting for join/leave deduplication.
-
 use crate::channel::outcome::{PresenceJoin, PresenceLeave};
 use crate::connection::handle::ConnectionHandle;
 use crate::presence::member::PresenceMember;
 use crate::protocol::event::{PresencePayload, ServerEvent};
 use crate::protocol::socket_id::SocketId;
-use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
-
-/// Above this subscriber count, `broadcast` fans the per-mailbox enqueue out
-/// across the rayon pool; at or below it the serial loop is cheaper than the
-/// pool dispatch overhead (presence/small channels stay serial).
-const PARALLEL_THRESHOLD: usize = 256;
-
-/// Subscribers per rayon job in the parallel fan-out. Sized so each job amortizes
-/// the work-stealing dispatch cost over a batch of (cheap) mailbox sends while
-/// still producing enough jobs to spread across the pool at N≫threshold.
-const SEND_CHUNK: usize = 512;
 
 struct Subscriber {
     handle: ConnectionHandle,
     member: Option<PresenceMember>,
 }
 
-/// One distinct presence user's roster entry. `conns` holds that user's live connections
-/// in JOIN order and `user_info` mirrors `conns[0]`'s — the roster advertises the value
-/// the user's OLDEST live connection presented, and only ever a live one's.
 struct PresenceUser {
     user_info: Value,
     conns: Vec<SocketId>,
 }
 
-/// Shared membership snapshot for fan-out: every `(socket_id, subscriber)` pair
-/// of a channel, behind one `Arc` so a broadcast can detach from the registry
-/// shard lock with a single refcount bump (F7).
-type SharedSnapshot = Arc<[(SocketId, Arc<Subscriber>)]>;
-
 #[derive(Default)]
 pub struct ChannelState {
     subscribers: HashMap<SocketId, Arc<Subscriber>>,
-    /// Distinct presence users in a `BTreeMap`: the map keeps the user ids in
-    /// SORTED order incrementally on every add/remove, so the roster walk below
-    /// is already ordered — no per-join `keys()` collect + re-sort, no unsorted
-    /// scatter pass (F8). The per-join allocation left is one `Arc` refcount
-    /// bump on the cached encoded roster frame (F-5); the owned per-join
-    /// `PresencePayload` clone is gone.
     users: BTreeMap<String, PresenceUser>,
-    /// Membership snapshot for fan-out, rebuilt lazily: `add`/`remove` reset it,
-    /// the next `fanout` rebuilds it under the caller's registry shard guard.
-    /// Retention bound: every membership change resets it, so a channel that
-    /// keeps ≥1 member holds at most ONE stale generation here — freed by the
-    /// next rebuild, or with the whole state when a vacate prunes the channel
-    /// (in-flight `Fanout`s keep one clone alive only until their `send`
-    /// completes).
-    snapshot: OnceLock<SharedSnapshot>,
-    /// The ENCODED `pusher_internal:subscription_succeeded` frame for the
-    /// current roster (F-5): built once per membership GENERATION by the same
-    /// `wire::encode` seam every frame uses, shared (`Arc`) by every presence
-    /// join of that generation instead of deep-cloning the roster into an owned
-    /// `PresencePayload` per join. A generation is everything the encoded bytes
-    /// depend on, so it ends on a change to the user SET *or* to any user's
-    /// `user_info`; a second connection of an existing user changes neither and
-    /// keeps sharing the `Arc`. Same OnceLock/take-on-mutation memoization
-    /// pattern as `snapshot` (R20).
     roster_frame: OnceLock<Arc<str>>,
 }
 
 impl ChannelState {
-    /// Add a subscriber. Returns `Some(PresenceJoin)` for presence channels.
-    ///
-    /// Idempotent per socket: a re-add REPLACES the socket's previous membership,
-    /// so the ws layer's duplicate-subscribe guard is an optimisation rather than
-    /// what keeps the roster consistent.
-    ///
-    /// `channel` is the registry key's channel (this state IS that key's
-    /// value; the sole production caller passes its own key): it is baked
-    /// verbatim into the cached `subscription_succeeded` frame the join
-    /// carries.
     pub fn add(
         &mut self,
         channel: &str,
@@ -105,7 +50,6 @@ impl ChannelState {
         });
         self.subscribers
             .insert(socket_id, Arc::new(Subscriber { handle, member }));
-        self.snapshot.take(); // membership changed: next fan-out rebuilds
         if join.as_ref().is_some_and(|j| j.first_for_user) {
             self.roster_frame.take();
         }
@@ -115,11 +59,8 @@ impl ChannelState {
         })
     }
 
-    /// Remove a subscriber by socket id. Returns `Some(PresenceLeave)` if it was a
-    /// presence member (with `last_for_user` set when its last connection left).
     pub fn remove(&mut self, socket_id: &SocketId) -> Option<PresenceLeave> {
         let sub = self.subscribers.remove(socket_id)?;
-        self.snapshot.take(); // membership changed: next fan-out rebuilds
         let member = sub.member.clone()?;
         let oldest_left = match self.users.get_mut(&member.user_id) {
             Some(u) => {
@@ -142,10 +83,6 @@ impl ChannelState {
         })
     }
 
-    /// Point a user's roster entry back at its oldest SURVIVING connection's `user_info`.
-    /// The entry mirrors one connection's value, so when that connection departs the entry
-    /// must follow, or the roster advertises metadata no live connection ever presented.
-    /// A changed value ends the roster generation just as a changed user set does.
     fn reseat_user_info(&mut self, user_id: &str, oldest: SocketId) {
         let Some(info) = self
             .subscribers
@@ -179,7 +116,6 @@ impl ChannelState {
         self.subscribers.is_empty()
     }
 
-    /// Distinct-user count (presence) — `None` for non-presence channels.
     pub fn user_count(&self) -> Option<usize> {
         if self.users.is_empty() {
             None
@@ -188,11 +124,6 @@ impl ChannelState {
         }
     }
 
-    /// Build the presence roster payload: sorted ids, id->user_info hash,
-    /// distinct count. One ordered walk of `users` — the BTreeMap maintains
-    /// the id order incrementally on add/remove, so `ids`, the `hash` keys and
-    /// `count` agree by construction and no re-sort happens (F8). Used only as
-    /// the serde input of the cached frame below (never handed out owned).
     fn roster(&self) -> PresencePayload {
         let hash: serde_json::Map<String, Value> = self
             .users
@@ -206,20 +137,6 @@ impl ChannelState {
         }
     }
 
-    /// The `pusher_internal:subscription_succeeded` frame for the CURRENT
-    /// distinct-user set, encoded ONCE per membership generation and shared
-    /// (`Arc` clone) by every presence join of that generation (F-5).
-    /// Rebuilt lazily here — under the caller's registry shard guard — the
-    /// first time a join needs it after a user-set change reset it.
-    ///
-    /// Byte-equality is STRUCTURAL, not merely tested: the cache string is
-    /// produced by the same `wire::encode` seam over the same structured
-    /// `ServerEvent::SubscriptionSucceeded` + `PresencePayload` serde types
-    /// that a fresh (uncached) encode would use — there is no second
-    /// serialization to drift. The roster goldens below pin the bytes. Like
-    /// the fan-out frame, it encodes at `ACTIVE_VERSIONS[0]` (one frame is
-    /// shared by every join of the generation; `Raw` delivery is
-    /// version-agnostic by design — see `transport::fanout`).
     pub(crate) fn cached_roster_frame(&self, channel: &str) -> Arc<str> {
         self.roster_frame
             .get_or_init(|| {
@@ -247,109 +164,38 @@ impl ChannelState {
             .collect()
     }
 
-    /// Capture this channel's half of a broadcast as an owned [`Fanout`]
-    /// snapshot: the wire frame encoded ONCE here (reusing a pre-encoded
-    /// `Raw` event's `Arc` rather than re-encoding) plus the channel's shared
-    /// membership snapshot (rebuilt here under the caller's guard iff
-    /// membership changed since the last fan-out; `except` is applied at send
-    /// time). Control events (`Close`) never reach this path.
-    ///
-    /// MUST be called while the caller holds the registry shard read guard;
-    /// the returned snapshot is then executed via [`Fanout::send`] AFTER that
-    /// guard is dropped, so the shard is never held across mailbox enqueues
-    /// (finding F7 — see `Registry::broadcast`).
-    ///
-    /// The snapshot is exactly the guard-time subscriber set: collect-then-send
-    /// races with concurrent subscribe/unsubscribe the same way the previous
-    /// send-under-guard loop did — a member removed after the snapshot may or
-    /// may not still receive the frame (at-most-once per mailbox, as ever).
     pub fn fanout<'a>(&self, event: &ServerEvent, except: Option<&'a SocketId>) -> Fanout<'a> {
-        // One frame is shared by every subscriber of the channel, so it encodes
-        // at `ACTIVE_VERSIONS[0]` — this is the LEGACY mailbox path (axum
-        // transport / tests); per-version fan-out lives in the percore sink
-        // (7.3).
-        let frame: Arc<str> = match event {
-            ServerEvent::Raw(f) => f.clone(),
-            other => Arc::from(
-                crate::protocol::wire::encode(crate::protocol::wire::ACTIVE_VERSIONS[0], other)
-                    .as_str(),
-            ),
-        };
+        let frame = crate::protocol::wire::encode_raw(event);
+        let subscribers = self
+            .subscribers
+            .iter()
+            .map(|(sid, sub)| (*sid, Arc::clone(sub)))
+            .collect();
         Fanout {
             frame,
+            subscribers,
             except,
-            snapshot: self
-                .snapshot
-                .get_or_init(|| {
-                    let mut v = Vec::with_capacity(self.subscribers.len());
-                    for (sid, sub) in &self.subscribers {
-                        v.push((*sid, Arc::clone(sub)));
-                    }
-                    Arc::from(v.into_boxed_slice())
-                })
-                .clone(),
-            // Path choice stays keyed on the FULL subscriber count so the
-            // serial/parallel cutover is identical to the previous in-guard
-            // loop.
-            parallel: self.subscribers.len() > PARALLEL_THRESHOLD,
         }
     }
 }
 
-/// One broadcast's fan-out, detached from the registry shard lock (F7): the
-/// frame encoded once plus a shared membership snapshot (one refcount for the
-/// whole subscriber set, not one handle clone per subscriber per broadcast),
-/// with the send path (serial vs rayon) chosen at snapshot time.
 pub struct Fanout<'a> {
     frame: Arc<str>,
-    snapshot: SharedSnapshot,
+    subscribers: Vec<(SocketId, Arc<Subscriber>)>,
     except: Option<&'a SocketId>,
-    parallel: bool,
 }
 
 impl Fanout<'_> {
-    /// Deliver the frame to every snapshotted mailbox — serially for small
-    /// snapshots, fanned out across the rayon work-stealing pool above
-    /// `PARALLEL_THRESHOLD`. Runs with NO registry shard guard held (that is
-    /// the point). For large channels the serial per-subscriber `mailbox.send`
-    /// loop is the publish-side bottleneck (at N=10k it caps fan-out below the
-    /// worker ceiling), hence the rayon path. This is correctness-safe:
-    /// subscribers are keyed by `SocketId`, so each distinct mailbox appears in
-    /// `snapshot` at most once and is sent to exactly once per broadcast — no
-    /// two threads ever push to the same mailbox, and per-channel send ordering
-    /// is preserved (a connection only receives via its own mailbox). Small
-    /// broadcasts stay on the serial path so presence/small channels pay zero
-    /// pool overhead.
     pub fn send(self) {
-        let except = self.except;
-        if !self.parallel {
-            for (sid, sub) in &*self.snapshot {
-                if Some(sid) == except {
-                    continue;
-                }
-                let _ = sub
-                    .handle
-                    .mailbox
-                    .send(ServerEvent::Raw(self.frame.clone()));
+        for (sid, sub) in &self.subscribers {
+            if Some(sid) == self.except {
+                continue;
             }
-            return;
+            let _ = sub
+                .handle
+                .mailbox
+                .send(ServerEvent::Raw(self.frame.clone()));
         }
-        // Chunk the fan-out so each rayon job does a meaningful batch of sends
-        // (a single `Mailbox::send` is ~tens of ns; per-element rayon dispatch
-        // would otherwise dominate). The frame `Arc` is cloned once per send.
-        // Each `send` also marks its target dirty + wakes that connection's
-        // worker (when the mailbox is wired).
-        self.snapshot.par_chunks(SEND_CHUNK).for_each(|chunk| {
-            for (sid, sub) in chunk {
-                if Some(sid) == except {
-                    continue;
-                }
-                let _ = sub
-                    .handle
-                    .mailbox
-                    .send(ServerEvent::Raw(self.frame.clone()));
-            }
-        });
     }
 }
 
@@ -514,11 +360,9 @@ mod tests {
     }
 
     #[test]
-    fn broadcast_parallel_path_delivers_to_all_and_excludes_sender() {
-        // > PARALLEL_THRESHOLD subscribers forces the rayon fan-out path; verify
-        // every mailbox receives exactly the encoded frame and `except` is skipped.
+    fn broadcast_large_channel_delivers_to_all_and_excludes_sender() {
         let mut s = ChannelState::default();
-        let n = PARALLEL_THRESHOLD + 50;
+        let n = 300;
         let mut rxs = Vec::with_capacity(n);
         let mut excluded_sid = None;
         for i in 0..n {

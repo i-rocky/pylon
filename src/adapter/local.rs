@@ -14,9 +14,6 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Send error (4009) + close (4009) frames to every handle in `handles` and
-/// return their socket ids. Shared by `terminate_user` and `purge_app` so the
-/// 4009 eviction logic lives in exactly one place.
 fn close_handles_4009(handles: Vec<ConnectionHandle>) -> Vec<SocketId> {
     let ids = handles.iter().map(|h| h.socket_id).collect();
     for h in handles {
@@ -28,6 +25,7 @@ fn close_handles_4009(handles: Vec<ConnectionHandle>) -> Vec<SocketId> {
             code: 4009,
             reason: "You got disconnected by the app.".to_string(),
         });
+        h.mailbox.force_close();
     }
     ids
 }
@@ -36,23 +34,8 @@ pub struct LocalAdapter {
     registry: Arc<Registry>,
     cache: CacheStore,
     users: UserRegistry,
-    /// Per-app connection index for `purge_app`. Shared with the percore worker
-    /// fleet (inserted on establish, removed on close) so `purge_app` can drain
-    /// ALL connections of a removed app — including idle (unsubscribed) ones that
-    /// would be invisible to the channel registry.
     app_registry: Arc<AppRegistry>,
-    /// Per-core SHARDED broadcast sink. Set by `run_percore` BEFORE any worker
-    /// spawns when the per-core transport is active; `None` for the legacy
-    /// (axum) transport and standalone tests. When present, channel broadcasts
-    /// are routed to the workers (each fans out to its own local subscribers,
-    /// no per-connection mpsc); when absent, the legacy registry mailbox path is
-    /// used. `OnceLock` because the sink is installed exactly once at startup.
     bcast_sink: std::sync::OnceLock<crate::transport::fanout::BroadcastSink>,
-    /// SP10 admission control: the percore broadcast pipeline's saturation flag.
-    /// Owned here (created at construction) so it can be shared with the REST
-    /// `AppState` (which reads it to 503) AND with the sink/workers (which set and
-    /// clear it) — `run_percore` installs a sink that points at this same flag.
-    /// Off-percore it simply stays `false`, so the 503 path is a no-op.
     saturated: crate::transport::fanout::SaturationFlag,
 }
 
@@ -68,45 +51,26 @@ impl LocalAdapter {
         }
     }
 
-    /// Install the per-core sharded broadcast sink. Called once by `run_percore`
-    /// before spawning workers; idempotent (a second call is ignored).
     pub fn set_broadcast_sink(&self, sink: crate::transport::fanout::BroadcastSink) {
         let _ = self.bcast_sink.set(sink);
     }
 
-    /// The shared saturation flag (SP10). `run_percore` builds the broadcast sink
-    /// around this very flag and binds the worker slots into it, so the
-    /// publishers' signal and the REST admission check observe the same state.
-    /// Cloned into `AppState` for the 503 gate.
     pub fn saturation_flag(&self) -> crate::transport::fanout::SaturationFlag {
         self.saturated.clone()
     }
 
-    /// The installed per-core broadcast sink, if any (percore active).
     fn broadcast_sink(&self) -> Option<&crate::transport::fanout::BroadcastSink> {
         self.bcast_sink.get()
     }
 
-    /// Every local subscription grouped per `(app, channel)`, with that channel's
-    /// subscriber socket ids. Exposed so the Redis adapter's membership heartbeat
-    /// can re-stamp each local member without reaching into the private registry;
-    /// the grouped shape lets it batch one multi-field HSET per channel hash.
     pub fn local_members(&self) -> Vec<((String, String), Vec<SocketId>)> {
         self.registry.local_members()
     }
 
-    /// Every local user binding grouped per `(app, user_id)`, with that user's
-    /// signed-in socket ids. Exposed so the Redis adapter's membership heartbeat
-    /// can re-stamp each local user binding's `expireAt` without reaching into
-    /// the private user registry, batching one multi-field HSET per `usr` hash.
     pub fn local_user_bindings(&self) -> Vec<((String, String), Vec<SocketId>)> {
         self.users.local_bindings()
     }
 
-    /// Record watchers locally and report the per-user LOCAL watcher edges. Returns
-    /// `(online, newly_watched)` — the node-local online subset plus the users whose
-    /// LOCAL watcher set went 0→1 here. The composing `RedisAdapter` calls this (not
-    /// via the `Adapter` trait) to drive the per-user `watch` Redis-sub lifecycle.
     pub fn watch_edges(
         &self,
         app: &str,
@@ -116,9 +80,6 @@ impl LocalAdapter {
         self.users.watch(app, handle, watched)
     }
 
-    /// Drop this connection's watch state and report the users whose LOCAL watcher set
-    /// dropped to empty here (1→0). The composing `RedisAdapter` uses these to
-    /// UNSUBSCRIBE the per-user `watch` Redis channel.
     pub fn unwatch_edges(&self, app: &str, socket_id: &SocketId) -> Vec<String> {
         self.users.unwatch(app, socket_id)
     }
@@ -153,20 +114,12 @@ impl Adapter for LocalAdapter {
         except: Option<SocketId>,
     ) -> Result<(), BroadcastError> {
         if let Some(sink) = self.broadcast_sink() {
-            // Per-core active: encode + WS-frame ONCE per active protocol
-            // version (U3 / 7.3: the sink message carries a `(version, frame)`
-            // pair per `wire::ACTIVE_VERSIONS` entry — a 1-element vec today,
-            // byte-identical to the previous single-frame build) and route the
-            // frames to every worker. Each worker delivers each subscriber the
-            // frame for ITS negotiated version; `Raw` events keep the
-            // no-re-encode property (one shared buffer across slots).
             let frames = crate::transport::fanout::frames_for(
                 crate::protocol::wire::ACTIVE_VERSIONS,
                 &event,
             );
             sink.broadcast(Arc::from(app), Arc::from(channel), frames, except);
         } else {
-            // Legacy mailbox path (axum transport / tests): UNCHANGED.
             self.registry
                 .broadcast(app, channel, &event, except.as_ref());
         }
@@ -197,15 +150,10 @@ impl Adapter for LocalAdapter {
     }
 
     async fn cache_set(&self, app: &str, channel: &str, event: CachedEvent, ttl: Duration) {
-        // The store stamps the per-entry TTL itself (moka evicts once it passes,
-        // even if the entry is never read again — G7).
         self.cache.set(app, channel, event, ttl);
     }
 
     async fn cache_get(&self, app: &str, channel: &str) -> Option<CachedEvent> {
-        // TTL-aware: moka checks the entry's deadline on read, so an expired
-        // (not yet evicted) entry reads as a miss. A ttl of 0 is immediately
-        // expired.
         self.cache.get(app, channel)
     }
 
@@ -232,34 +180,11 @@ impl Adapter for LocalAdapter {
     }
 
     async fn send_to_user(&self, app: &str, user_id: &str, event: ServerEvent) {
-        // F10 CONTRACT — do not pass `ServerEvent::Close` or `SubscriptionError`
-        // here: this path encodes once and flattens every non-`Raw` event to a
-        // shared `Raw` frame, which would strip the protocol semantics the
-        // worker's mailbox drain matches on for those variants (a real WS close
-        // frame + connection deindex for `Close`; the object-`data` shape for
-        // `SubscriptionError`). User events are data frames only — terminate a
-        // user's connections via `terminate_user` (which drives the proper
-        // error+close sequence through `close_handles_4009`).
         let handles = self.users.handles(app, user_id);
         if handles.is_empty() {
             return;
         }
-        // F10: a user event fans out to every socket signed in as `user_id`.
-        // Encode the frame ONCE (or reuse the payload when the caller already
-        // encoded it) and deliver `Raw` clones — each recipient's flush appends
-        // the same buffer by reference instead of re-serializing per socket.
-        // `Raw` is wire-identical to encoding the structured event (pinned by
-        // the golden wire-bytes tests), so the bytes per recipient are unchanged.
-        // The shared frame encodes at `ACTIVE_VERSIONS[0]` (the per-connection
-        // MAILBOX path re-encodes nothing by design; per-version fan-out lives
-        // in the percore sink — 7.3).
-        let frame: Arc<str> = match &event {
-            ServerEvent::Raw(f) => f.clone(),
-            other => Arc::from(
-                crate::protocol::wire::encode(crate::protocol::wire::ACTIVE_VERSIONS[0], other)
-                    .as_str(),
-            ),
-        };
+        let frame = crate::protocol::wire::encode_raw(&event);
         for h in handles {
             let _ = h.mailbox.send(ServerEvent::Raw(frame.clone()));
         }
@@ -271,7 +196,6 @@ impl Adapter for LocalAdapter {
         handle: ConnectionHandle,
         watched: Vec<String>,
     ) -> Vec<String> {
-        // Trait contract: return only the (node-local) online subset.
         self.users.watch(app, handle, watched).0
     }
 
@@ -284,14 +208,10 @@ impl Adapter for LocalAdapter {
     }
 
     async fn terminate_user(&self, app: &str, user_id: &str) -> Vec<SocketId> {
-        // Mirror soketi namespace.ts:179-188 — error frame then close, both 4009.
         close_handles_4009(self.users.handles(app, user_id))
     }
 
     async fn purge_app(&self, app_id: &str) -> Vec<SocketId> {
-        // Drain all connections for this app from the per-app index, then 4009-close
-        // each one. Each connection's on_close will self-clean its channel/user/presence
-        // registries, so no explicit registry teardown is needed here.
         close_handles_4009(self.app_registry.drain_app(app_id))
     }
 }

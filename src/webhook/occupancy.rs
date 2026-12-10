@@ -1,29 +1,12 @@
-//! Occupancy/presence lookup for the webhook reconnect-grace window (Task D1,
-//! extended by re-audit R12b). Before a debounced `channel_vacated` fires, the
-//! dispatcher re-checks the cluster subscription_count for the channel; before
-//! a debounced `member_removed` fires, it re-checks whether the user is a
-//! presence member again. A re-occupied channel / re-joined member suppresses
-//! the webhook (the hosted doc's "if the client reconnects within this delay,
-//! no webhooks will be sent" — scoped to BOTH events).
-
 use async_trait::async_trait;
 use std::sync::Arc;
 
-/// Source of the current cluster-wide subscription_count for a channel and of
-/// user presence. The dispatcher calls this at vacated/member_removed FIRE time
-/// to decide whether the client reconnected during the grace window.
 #[async_trait]
 pub trait OccupancySource: Send + Sync {
-    /// Current cluster-wide subscription_count for (app, channel).
     async fn subscription_count(&self, app: &str, channel: &str) -> usize;
-    /// Whether `user_id` is currently a presence member of (app, channel) —
-    /// the member analog of [`Self::subscription_count`], used by the
-    /// `member_removed` grace re-check.
     async fn is_member_present(&self, app: &str, channel: &str, user_id: &str) -> bool;
 }
 
-/// Adapter-backed occupancy source: defers to `Adapter::channel(...).subscription_count`
-/// and `Adapter::presence_members`.
 pub struct AdapterOccupancy(pub Arc<dyn crate::adapter::Adapter>);
 
 #[async_trait]

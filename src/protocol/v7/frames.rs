@@ -1,8 +1,3 @@
-//! v7 wire (de)serialization. `data` has no uniform encoding — a double-encoded
-//! JSON string on some frames, an inline object on others, absent on
-//! `pusher:cache_miss` — so each arm pins its own hosted-Pusher shape, and a new
-//! variant's must be looked up there rather than inferred from a rule.
-
 use crate::protocol::codec::DecodeError;
 use crate::protocol::command::ClientCommand;
 use crate::protocol::event::ServerEvent;
@@ -28,27 +23,11 @@ impl std::io::Write for StrWriter<'_> {
     }
 }
 
-/// Serialize one finished frame `Value` compactly into `out`. Produces the
-/// exact bytes `Value::to_string` always produced (`to_string` IS `to_writer`
-/// into a `Vec<u8>`), so the golden equivalence with the old encoder holds
-/// byte-for-byte. Infallible in practice: the only error source is the
-/// adapter's UTF-8 check, which serde_json output can never trip — the
-/// `debug_assert` keeps that contract observable in tests instead of the
-/// result being silently discarded.
 fn write_frame(out: &mut String, frame: Value) {
     let res = serde_json::to_writer(StrWriter(out), &frame);
     debug_assert!(res.is_ok(), "serde_json emitted invalid UTF-8: {res:?}");
 }
 
-/// Append the wire form of `event` to `out` WITHOUT clearing it (append
-/// semantics — callers may reuse one buffer across many frames).
-///
-/// The [`ServerEvent::Raw`] arm appends the payload by reference: the relayed
-/// frame (redis pubsub receive → fan-out) is shared by `Arc` and reused
-/// verbatim, so encoding the SAME event for N subscribers performs N appends
-/// into their respective buffers but ZERO clones of the shared payload
-/// (F6 / Task 6.4). Every other arm serializes exactly the JSON [`encode`]
-/// always produced.
 pub fn encode_into(event: &ServerEvent, out: &mut String) {
     match event {
         ServerEvent::ConnectionEstablished {
@@ -66,10 +45,6 @@ pub fn encode_into(event: &ServerEvent, out: &mut String) {
         ServerEvent::Ping => write_frame(out, json!({ "event": "pusher:ping", "data": {} })),
         ServerEvent::Pong => write_frame(out, json!({ "event": "pusher:pong", "data": {} })),
         ServerEvent::SubscriptionSucceeded { channel, presence } => {
-            // Non-presence `data` is the STRING "{}" — captured verbatim from
-            // hosted Pusher (ws-eu.pusher.com, protocol=7, 2026-08-30):
-            // {"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"c"}
-            // (P12; the doc page only specifies the presence shape).
             let data = match presence {
                 None => "{}".to_string(),
                 Some(p) => {
@@ -102,8 +77,6 @@ pub fn encode_into(event: &ServerEvent, out: &mut String) {
             user_id,
         } => {
             let mut frame = json!({ "event": event, "channel": channel, "data": data });
-            // Presence client-events carry the originator's `user_id` at the top
-            // level. Emit the key ONLY when present — never as `null`.
             if let Some(uid) = user_id {
                 frame["user_id"] = json!(uid);
             }
@@ -165,21 +138,12 @@ pub fn encode_into(event: &ServerEvent, out: &mut String) {
             );
         }
         ServerEvent::ClientEventError { code, message } => {
-            // Strict Pusher parity (1.8/P8): pusher:error is EXACTLY
-            // { event, data } — the protocol defines no top-level `channel`
-            // (channel-scoping belongs to pusher:subscription_error only).
             write_frame(
                 out,
                 json!({ "event": "pusher:error", "data": { "code": code, "message": message } }),
             );
         }
-        // Control frame — the connection task intercepts `Close` before encoding,
-        // so this arm is unreachable in practice; present only for exhaustiveness.
         ServerEvent::Close { .. } => {}
-        // Already a finished v7 wire frame (produced on the originating node and
-        // relayed verbatim by the Redis adapter): append it byte-for-byte BY
-        // REFERENCE — `&Arc<str>` deref-coerces to `&str` for `push_str`, so
-        // the shared payload is never cloned per subscriber (F6 / Task 6.4).
         ServerEvent::Raw(s) => out.push_str(s),
     }
 }

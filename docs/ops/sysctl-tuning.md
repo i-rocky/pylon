@@ -4,15 +4,15 @@ pylon is designed to hold **millions of mostly-idle** WebSocket connections on a
 single host. At that scale the bottleneck is not CPU but **per-connection kernel
 memory** and a handful of global kernel counters that default to values sized for
 a few thousand sockets. This document explains the settings applied by
-[`scripts/tune.sh`](../../scripts/tune.sh), why each one matters, and the kernel
+[`cargo xtask tune`](../../xtask/src/tune.rs), why each one matters, and the kernel
 memory floor that dictates how many connections a box can actually hold.
 
 These values are **applied for benchmarks and recommended for production**. Run
-the script as root before starting pylon, and persist the values in
+the task as root before starting pylon, and persist the values in
 `/etc/sysctl.d/` (or a config-management equivalent) so they survive reboots.
 
 ```bash
-sudo ./scripts/tune.sh
+sudo cargo xtask tune
 ```
 
 ## The ~3.2 KB/connection kernel floor

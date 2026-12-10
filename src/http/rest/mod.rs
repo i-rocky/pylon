@@ -1,5 +1,3 @@
-//! Pusher REST HTTP API: signed-request auth + the five endpoints.
-
 pub mod admin;
 pub mod auth;
 pub mod channels;
@@ -9,16 +7,44 @@ pub mod metrics;
 pub mod ratelimit;
 pub mod users;
 
+use crate::http::error::RestError;
 use crate::server::router::AppState;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{DefaultBodyLimit, Query};
 use axum::routing::{get, post};
 use axum::Router;
+use std::collections::HashMap;
 
-/// Mount the REST routes onto an existing router. `body_limit` caps the buffered
-/// request body (bytes) for the REST endpoints — applied here, before the
-/// handlers run, so an unauthenticated caller cannot force a large buffer ahead
-/// of the signature check. Scoped to the REST routes only (the WS upgrade and
-/// root routes keep axum's defaults).
+pub(crate) fn bearer_token(headers: &axum::http::HeaderMap) -> &str {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, token) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+        })
+        .unwrap_or("")
+}
+
+pub(crate) fn token_matches(expected: &str, presented: &str) -> bool {
+    !expected.is_empty() && crate::auth::signature::constant_time_eq(presented, expected)
+}
+
+pub(crate) fn query_params(
+    q: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<HashMap<String, String>, RestError> {
+    let pairs = q
+        .map(|Query(p)| p)
+        .map_err(|e| RestError::from_rejection(e.status(), e.body_text()))?;
+    let mut map = HashMap::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        if map.insert(k, v).is_some() {
+            return Err(RestError::bad_request("duplicate query parameter"));
+        }
+    }
+    Ok(map)
+}
+
 pub fn merge(router: Router<AppState>, body_limit: usize, state: AppState) -> Router<AppState> {
     let rest = Router::new()
         .route("/apps/{app_id}/events", post(events::post_events))
@@ -38,7 +64,7 @@ pub fn merge(router: Router<AppState>, body_limit: usize, state: AppState) -> Ro
         )
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(axum::middleware::from_fn_with_state(
-            state,
+            state.clone(),
             ratelimit::node_rate_limit,
         ));
     let probes = Router::new()
@@ -47,15 +73,15 @@ pub fn merge(router: Router<AppState>, body_limit: usize, state: AppState) -> Ro
         .route("/healthz", get(health::get_health))
         .route("/ready", get(health::get_ready))
         .route("/readyz", get(health::get_ready));
-    // The admin body is a tiny `{"key":"<app key>"}`; cap it explicitly (rather
-    // than relying on axum's global default) so the route stays bounded even if
-    // an operator disables the global limit. Defense-in-depth: the buffer is
-    // capped before `post_invalidate`'s auth check runs.
     let admin = Router::new()
         .route(
             "/admin/apps/{app_id}/invalidate",
             post(admin::post_invalidate),
         )
-        .layer(DefaultBodyLimit::max(4 * 1024));
+        .layer(DefaultBodyLimit::max(4 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            ratelimit::node_rate_limit,
+        ));
     router.merge(rest).merge(probes).merge(admin)
 }
