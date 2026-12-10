@@ -84,12 +84,19 @@ resources:
     cpu: "4000m"
     memory: "8Gi"
 
+# ── Extra pod annotations & env ──────────────────────────────────────────────
+podAnnotations: {}
+extraEnv: []
+extraEnvFrom: []
+
 # ── Security context ─────────────────────────────────────────────────────────
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65534    # nobody
   runAsGroup: 65534
   fsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
 
 containerSecurityContext:
   allowPrivilegeEscalation: false

@@ -1,12 +1,5 @@
-//! The seven webhook triggers and their exact JSON serialization (spec §4).
-//! Each `WebhookEvent` carries the app id (used to route at flush) plus the
-//! per-event fields; `to_json()` produces the object that goes in the envelope's
-//! `events` array, byte-shaped to match what pusher-http-node consumers expect.
-
 use serde_json::{json, Value};
 
-/// One webhook trigger. The `app` field routes the trigger to its app's config
-/// at flush time; it is NOT serialized into the wire object.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WebhookEvent {
     ChannelOccupied {
@@ -33,21 +26,12 @@ pub enum WebhookEvent {
         event: String,
         data: Value,
         socket_id: String,
-        /// Present only when the sender is a presence member of `channel`.
         user_id: Option<String>,
     },
     CacheMiss {
         app: String,
         channel: String,
     },
-    /// Verified against https://pusher.com/docs/channels/server_api/webhooks/
-    /// (checked 2026-08-30): "Channels will send a subscription_count webhook
-    /// whenever a new client subscribes or unsubscribes to a channel", payload
-    /// `{name, channel, subscription_count}` with the count as a JSON number.
-    /// Gated at emission on the app's Subscription Count feature flag
-    /// (`subscription_count_enabled`, the doc's App-Settings toggle), fires on
-    /// all channel types except presence, and NEVER carries a zero count (the
-    /// vacate edge's signal is `channel_vacated`).
     SubscriptionCount {
         app: String,
         channel: String,
@@ -56,7 +40,6 @@ pub enum WebhookEvent {
 }
 
 impl WebhookEvent {
-    /// The app id this trigger belongs to (used to route at flush; not serialized).
     pub fn app(&self) -> &str {
         match self {
             WebhookEvent::ChannelOccupied { app, .. }
@@ -69,7 +52,6 @@ impl WebhookEvent {
         }
     }
 
-    /// The `name` field of this event's wire object (also the `event_types` key).
     pub fn name(&self) -> &'static str {
         match self {
             WebhookEvent::ChannelOccupied { .. } => "channel_occupied",
@@ -82,7 +64,6 @@ impl WebhookEvent {
         }
     }
 
-    /// The exact JSON object placed in the envelope's `events` array (spec §4).
     pub fn to_json(&self) -> Value {
         match self {
             WebhookEvent::ChannelOccupied { channel, .. } => {
@@ -109,7 +90,6 @@ impl WebhookEvent {
                 obj.insert("name".into(), Value::String("client_event".into()));
                 obj.insert("channel".into(), Value::String(channel.clone()));
                 obj.insert("event".into(), Value::String(event.clone()));
-                // pusher-http-node 5.3.4 index.d.ts declares `data: string`; never double-encode.
                 let data_text = match data {
                     Value::String(already_text) => already_text.clone(),
                     value => value.to_string(),

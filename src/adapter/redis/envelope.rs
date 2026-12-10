@@ -1,10 +1,3 @@
-//! Broadcast envelope for cross-node pub/sub. One node PUBLISHes this;
-//! other nodes receive it, check `is_from`, and route to local sockets.
-
-/// Discriminator selecting how a receiver routes an [`Envelope`]. Defaults to
-/// `Broadcast` so legacy SP7a/b payloads (written before this field existed)
-/// decode unchanged. For the user-directed kinds, `Envelope::channel` carries
-/// the target `user_id` rather than a channel name.
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub enum EnvelopeKind {
     #[default]
@@ -25,40 +18,14 @@ pub struct Envelope {
     #[serde(default)]
     pub kind: EnvelopeKind,
     pub channel: String,
-    // F-1: `event` is `#[serde(default)]` so a NEW-only envelope — emitted with
-    // `PYLON_CLUSTER_ENVELOPE_COMPAT=0` (frame_b64, no `event` member) — decodes
-    // on every receiver that SHIPS this knob (the field resolves to `Null`;
-    // `frame()` then takes `frame_b64`). This accommodation post-dates v0.3.0 —
-    // a released-0.3.0 receiver has no default here and fails the decode (see
-    // `released_030_receiver_cannot_decode_compat_off_emissions`). Old-only
-    // envelopes (event, no frame_b64) decode as before.
     #[serde(default)]
     pub event: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub except: Option<String>,
-    /// Additive (F16): the pre-encoded v7 frame as base64 of its RAW bytes.
-    /// By default (`PYLON_CLUSTER_ENVELOPE_COMPAT=1`) `event` still carries the
-    /// frame as a JSON string — its exact pre-F16 shape — so the two fields
-    /// travel together and BOTH old and new nodes relay correctly during a
-    /// mixed-version rolling upgrade:
-    /// * an OLD receiver ignores this unknown field (the struct does NOT use
-    ///   `deny_unknown_fields`, so serde skips it) and reads `event`;
-    /// * a NEW receiver prefers this field ([`Envelope::frame`]) because base64
-    ///   needs no JSON escape/unescape round-trip, falling back to `event`
-    ///   when an old sender emitted none.
-    ///
-    /// With the compat knob OFF ([`Envelope::encode_with`]) this field is the
-    /// ONLY carrier: emitters omit the legacy `event` member for frame kinds.
-    ///
-    /// `None` for the non-frame kinds (`event` is `Null` there).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub frame_b64: Option<String>,
 }
 
-/// The `legacy_event = false` wire shape of a frame-carrying [`Envelope`]: every
-/// field in the SAME declaration order minus the legacy `event` member, so the
-/// only difference from the compat (default) shape is that one missing field.
-/// A borrowed shim (zero-clone) used only by [`Envelope::encode_with`].
 #[derive(serde::Serialize)]
 struct FrameOnlyWire<'a> {
     node_id: &'a str,
@@ -71,36 +38,15 @@ struct FrameOnlyWire<'a> {
 }
 
 impl Envelope {
-    /// Standard-alphabet base64 of the raw frame bytes — the value of the
-    /// additive `frame_b64` field.
     pub fn encode_frame_b64(frame: &str) -> String {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(frame.as_bytes())
     }
 
-    /// Serialize to JSON bytes for PUBLISH.
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("Envelope is always serializable")
     }
 
-    /// Serialize to JSON bytes for PUBLISH, choosing the wire shape per the
-    /// cluster envelope compat knob (`PYLON_CLUSTER_ENVELOPE_COMPAT`).
-    ///
-    /// `legacy_event = true` (the default; identical to [`Envelope::encode`])
-    /// emits BOTH the legacy `event` JSON string and the additive `frame_b64` —
-    /// the exact F16 double-carry that keeps a 0.2.x↔0.3.x mixed fleet relaying
-    /// in both directions. `legacy_event = false` — legal only on a fleet whose
-    /// EVERY node ships this knob (v0.3.0 alone does NOT qualify: a 0.3.0
-    /// receiver still requires `event` and silently drops compat-off envelopes)
-    /// — OMITS `event` for frame-carrying envelopes (roughly halving the
-    /// cluster-bus bandwidth); frame-less control envelopes (the `Null` /
-    /// watch / terminate kinds, which carry no `frame_b64`) keep their exact
-    /// shape either way.
-    ///
-    /// The receive-side counterpart of this contract is `event`'s
-    /// `#[serde(default)]` — it shipped WITH this knob, which is exactly why
-    /// the fleet threshold is "ships the knob", not "≥0.3.0" (see
-    /// `released_030_receiver_cannot_decode_compat_off_emissions`).
     pub fn encode_with(&self, legacy_event: bool) -> Vec<u8> {
         if legacy_event || self.frame_b64.is_none() {
             return self.encode();
@@ -116,18 +62,10 @@ impl Envelope {
         .expect("Envelope is always serializable")
     }
 
-    /// Deserialize from the bytes received in a SUBSCRIBE message.
     pub fn decode(bytes: &[u8]) -> serde_json::Result<Envelope> {
         serde_json::from_slice(bytes)
     }
 
-    /// The pre-encoded v7 frame this envelope carries, if any — `None` for the
-    /// non-frame kinds. Prefers the additive `frame_b64` (base64 of the raw
-    /// frame bytes: no JSON string escaping on either end) and falls back to
-    /// the legacy `event` JSON string, so a mixed-version cluster relays in
-    /// both directions. A malformed `frame_b64` (impossible from our senders)
-    /// or invalid UTF-8 after decode falls back to the legacy field rather
-    /// than dropping the frame.
     pub fn frame(&self) -> Option<std::sync::Arc<str>> {
         use base64::Engine as _;
         if let Some(b64) = self.frame_b64.as_deref() {
@@ -142,8 +80,6 @@ impl Envelope {
             .map(|s| std::sync::Arc::from(s.to_string()))
     }
 
-    /// Returns `true` when this envelope was published by the local node
-    /// (`my_node_id`). The receiver should drop the message in that case.
     pub fn is_from(&self, my_node_id: &str) -> bool {
         self.node_id == my_node_id
     }

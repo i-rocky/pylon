@@ -15,8 +15,6 @@
 
 use bytes::{Bytes, BytesMut};
 
-/// WebSocket frame opcode (RFC 6455 §5.2). Only the opcodes pylon handles are
-/// modelled; reserved opcodes are rejected during parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpCode {
     Continuation,
@@ -28,7 +26,6 @@ pub enum OpCode {
 }
 
 impl OpCode {
-    /// Map the 4-bit opcode nibble onto a known [`OpCode`].
     fn from_u8(v: u8) -> Result<OpCode, ParseError> {
         Ok(match v {
             0x0 => OpCode::Continuation,
@@ -41,7 +38,6 @@ impl OpCode {
         })
     }
 
-    /// The wire nibble for this opcode.
     fn as_u8(self) -> u8 {
         match self {
             OpCode::Continuation => 0x0,
@@ -53,15 +49,11 @@ impl OpCode {
         }
     }
 
-    /// Control frames (Close/Ping/Pong) carry tighter constraints (RFC 6455 §5.5):
-    /// payload ≤ 125 bytes and they must not be fragmented (FIN must be set).
     fn is_control(self) -> bool {
         matches!(self, OpCode::Close | OpCode::Ping | OpCode::Pong)
     }
 }
 
-/// A single parsed WebSocket frame. `payload` is an unmasked, owned slice into
-/// the source buffer (zero-copy `Bytes`).
 #[derive(Debug)]
 pub struct Frame {
     pub fin: bool,
@@ -69,31 +61,16 @@ pub struct Frame {
     pub payload: Bytes,
 }
 
-/// Why a [`parse`] attempt did not yield a frame.
 #[derive(Debug, PartialEq)]
 pub enum ParseError {
-    /// Not enough bytes buffered yet; the caller should read more and retry.
-    /// The source buffer is left untouched.
     Incomplete,
-    /// A fatal protocol violation; the connection must be closed.
     Protocol(&'static str),
-    /// The declared payload length exceeds the caller's `max_payload` budget.
     TooLarge,
 }
 
-/// Parse one WebSocket frame from the front of `buf`.
-///
-/// On success the frame's bytes (header + payload) are consumed from `buf` and
-/// the returned [`Frame::payload`] is unmasked. On [`ParseError::Incomplete`]
-/// the buffer is left exactly as it was so the caller can read more and retry.
-/// `max_payload` bounds the accepted payload size ([`ParseError::TooLarge`]).
-///
-/// This parses **client → server** frames, which RFC 6455 §5.1 requires to be
-/// masked; an unmasked client frame is a [`ParseError::Protocol`].
 pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError> {
     let available = buf.len();
 
-    // Need at least the 2-byte base header.
     if available < 2 {
         return Err(ParseError::Incomplete);
     }
@@ -102,7 +79,6 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
     let b1 = buf[1];
 
     let fin = b0 & 0x80 != 0;
-    // RSV1..3 must be zero (no extensions negotiated).
     if b0 & 0x70 != 0 {
         return Err(ParseError::Protocol("reserved bits set"));
     }
@@ -111,8 +87,6 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
     let masked = b1 & 0x80 != 0;
     let len7 = (b1 & 0x7F) as usize;
 
-    // Resolve the extended-length form. `header_len` is the total number of
-    // bytes before the payload (base header + extended length + mask key).
     let (payload_len, len_field_bytes) = match len7 {
         126 => {
             if available < 4 {
@@ -128,11 +102,9 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
             let raw = u64::from_be_bytes([
                 buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
             ]);
-            // RFC 6455 §5.2: the most-significant bit of a 64-bit length MUST be 0.
             if raw & 0x8000_0000_0000_0000 != 0 {
                 return Err(ParseError::Protocol("64-bit length high bit set"));
             }
-            // Guard the usize cast on 32-bit targets; oversized is TooLarge below.
             if raw > usize::MAX as u64 {
                 return Err(ParseError::TooLarge);
             }
@@ -141,7 +113,6 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
         n => (n, 0),
     };
 
-    // Control-frame constraints (RFC 6455 §5.5): no fragmentation, ≤125 bytes.
     if opcode.is_control() {
         if !fin {
             return Err(ParseError::Protocol("fragmented control frame"));
@@ -151,7 +122,6 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
         }
     }
 
-    // Client frames must be masked (RFC 6455 §5.1).
     if !masked {
         return Err(ParseError::Protocol("unmasked client frame"));
     }
@@ -163,7 +133,6 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
     let mask_bytes = 4usize; // masked is guaranteed true here.
     let header_len = 2 + len_field_bytes + mask_bytes;
 
-    // Do we have the whole frame buffered yet?
     let total = match header_len.checked_add(payload_len) {
         Some(t) => t,
         None => return Err(ParseError::TooLarge),
@@ -172,7 +141,6 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
         return Err(ParseError::Incomplete);
     }
 
-    // Commit: split the full frame out of the caller's buffer.
     let mut frame_bytes = buf.split_to(total);
     let key = [
         frame_bytes[2 + len_field_bytes],
@@ -181,8 +149,6 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
         frame_bytes[2 + len_field_bytes + 3],
     ];
 
-    // Drop the header, leaving only the (still-masked) payload, then unmask it
-    // in place. `freeze` hands out a zero-copy `Bytes` over the same allocation.
     let _ = frame_bytes.split_to(header_len);
     unmask(&mut frame_bytes, key);
 
@@ -199,10 +165,6 @@ pub fn parse(buf: &mut BytesMut, max_payload: usize) -> Result<Frame, ParseError
 /// Processes 8 bytes per iteration against a u64-broadcast key, with a scalar
 /// tail for the remainder. Pure safe Rust — no `unsafe`, no `align_to`.
 fn unmask(data: &mut [u8], key: [u8; 4]) {
-    // Broadcast the 4-byte key to 8 bytes so we can XOR a whole word at a time.
-    // The masking sequence is key[0..4] repeating, so the 8-byte pattern is
-    // [k0 k1 k2 k3 k0 k1 k2 k3]; since len%4 chunking aligns on word boundaries
-    // (8 is a multiple of 4), every 8-byte block sees the same broadcast word.
     let key64 = u64::from_le_bytes([
         key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
     ]);
@@ -212,21 +174,16 @@ fn unmask(data: &mut [u8], key: [u8; 4]) {
         *chunk = (u64::from_le_bytes(*chunk) ^ key64).to_le_bytes();
     }
 
-    // Scalar tail (0..7 bytes). The tail starts at an offset that is a multiple
-    // of 8, hence a multiple of 4, so byte i of the tail uses key[i % 4].
     for (i, byte) in tail.iter_mut().enumerate() {
         *byte ^= key[i % 4];
     }
 }
 
-/// Encode a **server → client** frame (always unmasked, FIN set) and append it
-/// to `out`. Chooses the minimal length form for `payload`.
 pub fn encode(out: &mut BytesMut, fin: bool, opcode: OpCode, payload: &[u8]) {
     let b0 = if fin { 0x80 } else { 0x00 } | opcode.as_u8();
     out.extend_from_slice(&[b0]);
 
     let len = payload.len();
-    // MASK bit is never set on server frames.
     if len <= 125 {
         out.extend_from_slice(&[len as u8]);
     } else if len <= u16::MAX as usize {
@@ -240,8 +197,6 @@ pub fn encode(out: &mut BytesMut, fin: bool, opcode: OpCode, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// Convenience: encode an unmasked server **text** frame (FIN set) carrying the
-/// given v7 JSON payload.
 pub fn encode_text(out: &mut BytesMut, payload: &[u8]) {
     encode(out, true, OpCode::Text, payload);
 }

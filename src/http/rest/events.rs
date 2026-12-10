@@ -1,9 +1,8 @@
-//! POST /apps/{app_id}/events and /batch_events.
-
 use crate::channel::cache::CachedEvent;
 use crate::channel::kind::{validate_channel_name, AuthKind, ChannelInfo};
 use crate::http::error::RestError;
 use crate::http::rest::auth::authenticate;
+use crate::http::rest::query_params;
 use crate::http::rest::ratelimit::RateDecision;
 use crate::protocol::event::ServerEvent;
 use crate::protocol::socket_id::SocketId;
@@ -17,14 +16,12 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// Unwrap the `Result<Query<..>, QueryRejection>` extractor: a query-string
-/// rejection (R15) renders the same JSON `{"error","status"}` body as every
-/// other REST error instead of axum's plain text.
-fn query_params(
-    q: Result<Query<HashMap<String, String>>, QueryRejection>,
-) -> Result<HashMap<String, String>, RestError> {
-    q.map(|Query(p)| p)
-        .map_err(|e| RestError::from_rejection(e.status(), e.body_text()))
+fn valid_trigger_channel(ch: &str, max_len: usize) -> bool {
+    if let Some(uid) = ch.strip_prefix(crate::channel::kind::SERVER_TO_USER_PREFIX) {
+        !uid.is_empty() && ch.len() <= max_len && !uid.bytes().any(|b| b.is_ascii_control())
+    } else {
+        validate_channel_name(ch, max_len)
+    }
 }
 
 #[derive(Deserialize)]
@@ -61,14 +58,6 @@ fn wants(info: Option<&str>, attr: &str) -> bool {
     info.is_some_and(|s| s.split(',').any(|a| a.trim() == attr))
 }
 
-/// Hosted Pusher's HTTP API validates `socket_id` server-side and rejects a
-/// malformed value with 400; `pusher-http-node`'s `validateSocketId` enforces
-/// the same shape client-side: `\A\d+\.\d+\z` — two non-empty runs of ASCII
-/// digits joined by exactly one `.`, no sign, no whitespace, no extra dots.
-/// The length bound is [`SocketId::CAPACITY`] and is checked first: it rejects
-/// a multi-megabyte string in O(1), and it keeps every accepted id short enough
-/// that `SocketId::from_raw` — which truncates rather than rejecting — cannot
-/// shorten it into one that matches no connection and so excludes nothing.
 fn valid_socket_id(s: &str) -> bool {
     if s.is_empty() || s.len() > SocketId::CAPACITY {
         return false;
@@ -84,32 +73,10 @@ fn valid_socket_id(s: &str) -> bool {
     }
 }
 
-/// R9 — Pusher REST doc (General): "For POST requests, parameters MAY be
-/// submitted in the query string but SHOULD be submitted in the POST body as a
-/// JSON hash". After parsing the JSON body, any top-level trigger field the
-/// body does NOT carry falls back to the query map (already URL-decoded by
-/// axum's `Query` extractor); on conflict the body always wins.
-///
-/// `data` is byte-identical either way: the query value `data=%22hi%22` decodes
-/// to the string `"hi"` (quotes included) — exactly the string the body form
-/// `{"data":"\"hi\""}` carries — so both sources feed the same
-/// [`TriggerBody::data`] and downstream validation/delivery unchanged.
-///
-/// Scope notes:
-/// - `channels` accepts a single plain `channels=<name>` query value as a
-///   one-element list. The doc's repeated `channels[]=a&channels[]=b` form is
-///   NOT supported: the query map collapses duplicate keys (last wins), which
-///   would silently DROP channels — a multi-channel trigger must use the body.
-/// - `/batch_events` deliberately has NO fallback (see `post_batch`): its sole
-///   parameter `batch` is an array of event objects with no documented
-///   query-string representation — the doc's arrays-in-query note
-///   (`channels[]=…`) appears only under the single trigger endpoint.
 fn merged_trigger_body(
     body: &[u8],
     params: &HashMap<String, String>,
 ) -> Result<TriggerBody, RestError> {
-    // An all-query trigger sends an empty body; treat it as `{}` so every field
-    // can come from the query map.
     let mut root: Value = if body.is_empty() {
         Value::Object(Map::new())
     } else {
@@ -138,7 +105,6 @@ fn merged_trigger_body(
     serde_json::from_value(root).map_err(|_| RestError::bad_request("invalid request body"))
 }
 
-/// Broadcast one event string to a channel, excluding `socket_id` if present.
 async fn deliver(
     state: &AppState,
     app_id: &str,
@@ -147,20 +113,10 @@ async fn deliver(
     data: &str,
     socket_id: Option<&str>,
 ) -> Result<(), RestError> {
-    // Server-to-user: a `sendToUser` REST trigger targets `#server-to-user-<id>`,
-    // which is never a registry channel. Route it to the user's live connections
-    // via the user registry instead of broadcasting (and never cache it). The
-    // delivered frame is byte-identical to a normal channel event so pusher-js's
-    // `#server-to-user-<id>` handler processes it.
     if let Some(user_id) = channel.strip_prefix(crate::channel::kind::SERVER_TO_USER_PREFIX) {
-        // Reject a malformed empty user id (e.g. exactly "#server-to-user-"):
-        // deliver to nobody rather than returning a misleading 200-with-no-effect.
         if user_id.is_empty() {
-            return Ok(());
+            return Err(RestError::bad_request("Invalid channel name"));
         }
-        // NB: `socket_id` exclusion is intentionally NOT applied to server-to-user
-        // delivery — there is no "originating socket" among the user's connections
-        // (the trigger comes from the server via REST). Matches soketi's user-channel path.
         state
             .adapter
             .send_to_user(
@@ -176,10 +132,6 @@ async fn deliver(
             .await;
         return Ok(());
     }
-    // Cache channels retain their last event for replay to new subscribers. Written
-    // BEFORE the broadcast: a subscriber joining concurrently replays from this cache
-    // asynchronously, so a cache still holding the PREVIOUS event once this one is
-    // already on the wire hands that subscriber a stale event after the fresh one.
     if ChannelInfo::of(channel).cache {
         state
             .adapter
@@ -219,7 +171,6 @@ async fn deliver(
         })
 }
 
-/// Build the per-channel `info` attributes object (empty if nothing requested).
 async fn channel_attrs(
     state: &AppState,
     app_id: &str,
@@ -248,18 +199,12 @@ pub async fn post_events(
     State(state): State<AppState>,
     Path(app_id): Path<String>,
     OriginalUri(uri): OriginalUri,
-    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Value>, RestError> {
-    // Map the body-limit rejection (413) into a RestError so it renders the
-    // same JSON error body as every other REST error.
     let body = body.map_err(|e| RestError::from_rejection(e.status(), e.body_text()))?;
     let params = query_params(query)?;
     let app = authenticate(&state, &app_id, "POST", uri.path(), &params, &body).await?;
-    // SP10 admission control: under sustained overload the percore broadcast
-    // pipeline is saturated — reject the publish (503 + Retry-After) instead of
-    // broadcasting, so the publisher backs off and the fast path is never
-    // throttled. Off-percore `is_saturated()` is always false (no-op).
     if state.is_saturated() {
         return Err(RestError::service_unavailable("Server overloaded"));
     }
@@ -270,13 +215,9 @@ pub async fn post_events(
     if t.data.len() > state.config.max_event_payload_bytes {
         return Err(RestError::payload_too_large("Event message over 10k"));
     }
-    // P9: enforce event-name length cap.
     if t.name.len() > state.config.max_event_name_length {
         return Err(RestError::bad_request("Event name too long"));
     }
-    // Validated on the MERGED body (`t`), not the raw JSON, so the R9
-    // query-string fallback path is covered too — a trigger with
-    // `socket_id` only in the query string must not bypass this check.
     if let Some(sid) = t.socket_id.as_deref() {
         if !valid_socket_id(sid) {
             return Err(RestError::bad_request("Invalid socket id"));
@@ -290,17 +231,11 @@ pub async fn post_events(
     if channels.is_empty() || channels.len() > state.config.max_channels_per_publish {
         return Err(RestError::bad_request("invalid channel count"));
     }
-    // P8: validate every channel name (length + charset).
-    // `#server-to-user-` channels are a special reserved namespace handled by
-    // `deliver()` and are exempt from the normal charset check (they start with `#`).
     for ch in &channels {
-        if !ch.starts_with(crate::channel::kind::SERVER_TO_USER_PREFIX)
-            && !validate_channel_name(ch, state.config.max_channel_name_length)
-        {
+        if !valid_trigger_channel(ch, state.config.max_channel_name_length) {
             return Err(RestError::bad_request("Invalid channel name"));
         }
     }
-    // Encrypted channels must be triggered solo — no mixing with any other channel.
     let encrypted = channels
         .iter()
         .filter(|c| ChannelInfo::of(c).auth == AuthKind::PrivateEncrypted)
@@ -348,22 +283,15 @@ pub async fn post_batch(
     State(state): State<AppState>,
     Path(app_id): Path<String>,
     OriginalUri(uri): OriginalUri,
-    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Value>, RestError> {
-    // Map the body-limit rejection (413) into a RestError (see `post_events`).
     let body = body.map_err(|e| RestError::from_rejection(e.status(), e.body_text()))?;
     let params = query_params(query)?;
     let app = authenticate(&state, &app_id, "POST", uri.path(), &params, &body).await?;
-    // SP10 admission control: reject under saturation (see `post_events`).
     if state.is_saturated() {
         return Err(RestError::service_unavailable("Server overloaded"));
     }
-    // NB (R9): unlike `post_events`, there is NO query-string fallback here —
-    // `batch` is an array of event objects with no documented query encoding
-    // (the doc's `channels[]=` note covers only the single trigger endpoint),
-    // so the JSON body is the sole source. Pinned by
-    // `rest_batch_events_empty_body_still_400`.
     let b: BatchBody = serde_json::from_slice(&body)
         .map_err(|_| RestError::bad_request("invalid request body"))?;
     if b.batch.is_empty() || b.batch.len() > state.config.max_batch_events {
@@ -380,26 +308,16 @@ pub async fn post_batch(
             return Err(RestError::payload_too_large("Event message over 10k"));
         }
     }
-    // P9: enforce event-name length cap for every batch item.
     for item in &b.batch {
         if item.name.len() > state.config.max_event_name_length {
             return Err(RestError::bad_request("Event name too long"));
         }
     }
-    // P8: validate every channel name (length + charset).
-    // `#server-to-user-` channels are exempt (handled as special reserved namespace).
     for item in &b.batch {
-        if !item
-            .channel
-            .starts_with(crate::channel::kind::SERVER_TO_USER_PREFIX)
-            && !validate_channel_name(&item.channel, state.config.max_channel_name_length)
-        {
+        if !valid_trigger_channel(&item.channel, state.config.max_channel_name_length) {
             return Err(RestError::bad_request("Invalid channel name"));
         }
     }
-    // Validate every item's `socket_id` (see `post_events`) BEFORE the delivery
-    // loop below — a batch must not partially deliver and then reject on a
-    // later item's bad socket_id.
     for item in &b.batch {
         if let Some(sid) = item.socket_id.as_deref() {
             if !valid_socket_id(sid) {
@@ -768,9 +686,10 @@ mod tests {
     async fn server_to_user_trigger_with_an_empty_user_id_writes_nothing() {
         let adapter = write_order_adapter();
         let state = write_order_state(adapter.clone());
-        deliver(&state, "app1", "#server-to-user-", "ev", "\"p\"", None)
+        let err = deliver(&state, "app1", "#server-to-user-", "ev", "\"p\"", None)
             .await
-            .unwrap();
+            .expect_err("empty user id must be rejected with 400");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
         assert!(
             adapter.writes.lock().unwrap().is_empty(),
             "an empty user id must produce neither a broadcast nor a cache write"
@@ -842,7 +761,7 @@ mod tests {
                 axum::extract::State(state),
                 Path("app1".to_string()),
                 OriginalUri(path.parse().unwrap()),
-                Ok(Query(params)),
+                Ok(Query(params.into_iter().collect())),
                 Ok(Bytes::from_static(body)),
             )
             .await
@@ -894,7 +813,7 @@ mod tests {
                 axum::extract::State(state),
                 Path("app1".to_string()),
                 OriginalUri(path.parse().unwrap()),
-                Ok(Query(params)),
+                Ok(Query(params.into_iter().collect())),
                 Ok(Bytes::from_static(body)),
             )
             .await

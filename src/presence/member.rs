@@ -1,5 +1,3 @@
-//! A presence channel member, parsed from the client's `channel_data` JSON.
-
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,13 +12,10 @@ pub enum ChannelDataError {
     MissingUserId,
 }
 
-/// Parse `channel_data` (e.g. `{"user_id":10,"user_info":{...}}`). `user_id` is
-/// required and normalized to a string (Pusher allows numeric ids); `user_info`
-/// is optional and defaults to `null`.
 pub fn parse_channel_data(raw: &str) -> Result<PresenceMember, ChannelDataError> {
     let v: Value = serde_json::from_str(raw).map_err(|_| ChannelDataError::NotJson)?;
     let user_id = match v.get("user_id") {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         _ => return Err(ChannelDataError::MissingUserId),
     };

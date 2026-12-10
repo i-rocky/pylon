@@ -67,10 +67,10 @@ toolchain. Run it before opening a pull request if you don't have the
 services below available locally:
 
 ```bash
-scripts/test-no-infra.sh
+cargo xtask test-no-infra
 ```
 
-`scripts/test-no-infra.sh` is the single source for this command: CI's
+`cargo xtask test-no-infra` is the single source for this command: CI's
 `check` job (services running) and its `check-no-infra` job (none at all)
 both run it verbatim, so this page and CI cannot drift apart — a future test
 that quietly needs a service (like one that used to sit here, see "Cluster /

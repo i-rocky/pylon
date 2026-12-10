@@ -1,5 +1,3 @@
-//! `pusher:signin` handling, split from `ws::handler`.
-
 use super::handler::ConnectionContext;
 use crate::protocol::error::PusherError;
 use crate::protocol::event::ServerEvent;
@@ -7,15 +5,9 @@ use crate::user::parse_user_data;
 
 impl ConnectionContext {
     pub(in crate::ws) async fn signin(&mut self, auth: String, user_data: String) {
-        // U1 / Task 7.2: user authentication is a version capability. A
-        // version without it gets the EXACT frames every other rejected
-        // signin gets today (`fail_signin`: `pusher:error` 4009 then Close
-        // 4009) — byte-identical reuse, no new wire shape. Gated before the
-        // re-signin check: an incapable version rejects signin outright.
         if !self.capabilities.user_auth {
             return self.fail_signin("Connection not authorized.");
         }
-        // Re-signin: same user_data is idempotent (re-ack); different is fatal.
         if let Some(existing) = &self.user {
             if existing.user_data_raw == user_data {
                 self.send_self(ServerEvent::SigninSuccess { user_data });
@@ -24,7 +16,6 @@ impl ConnectionContext {
             }
             return;
         }
-        // 1. Verify the signature. All failures collapse to one 4009 (no secret leak).
         if crate::auth::user::verify(
             &self.app.key,
             &self.app.secret,
@@ -36,14 +27,12 @@ impl ConnectionContext {
         {
             return self.fail_signin("Connection not authorized.");
         }
-        // 2. Parse + validate user_data (id must be a non-empty string).
         let user = match parse_user_data(&user_data) {
             Ok(u) => u,
             Err(_) => {
                 return self.fail_signin("The returned user data must contain the \"id\" field.")
             }
         };
-        // 3. Register and acknowledge.
         let outcome = self
             .adapter
             .signin_user(&self.app.id, &user.id, self.handle())
@@ -51,31 +40,15 @@ impl ConnectionContext {
         self.send_self(ServerEvent::SigninSuccess {
             user_data: user.user_data_raw.clone(),
         });
-        // Watchlist: notify watchers if this signin brought the user online,
-        // then register this connection's own watchlist and snapshot who's online.
-        //
-        // Clustered: the bridge owns the cluster-wide online edge — it notifies THIS
-        // node's local watchers AND publishes WatchOnline to remote nodes, both keyed on
-        // the CLUSTER `first_for_user` (not the node-local `outcome.first_for_user`, which
-        // would fire on the wrong edge and reach only local watchers). The handler MUST
-        // NOT emit the node-local notify here.
         if !self.clustered && outcome.first_for_user {
             self.notify_watchers(&user.id, "online").await;
         }
-        // U1 / Task 7.2: watchlists are a version capability. A version
-        // without them still signs in (`signin_success` above) but registers
-        // no watches and sends no initial online snapshot — a skip, not a
-        // rejection, so signin degrades gracefully.
         let watched = if self.capabilities.watchlist {
             self.capped_watchlist(&user.watchlist)
         } else {
             Vec::new()
         };
         if !watched.is_empty() {
-            // Always fire the watch (in cluster mode this fires the cluster Watch cmd, which
-            // SUBSCRIBEs the per-user watch channels + sends the CLUSTER online snapshot via
-            // the mailbox). The RETURNED `online` is the node-local set; in cluster mode it
-            // is ignored (the bridge sends the authoritative cluster snapshot).
             let online = self
                 .adapter
                 .watch(&self.app.id, self.handle(), watched)
@@ -92,8 +65,6 @@ impl ConnectionContext {
         self.user = Some(user);
     }
 
-    /// Truncate the watchlist to the configured cap, emitting a non-fatal 4302
-    /// (overflow) error when it is exceeded. Signin still proceeds.
     fn capped_watchlist(&self, watchlist: &[String]) -> Vec<String> {
         let max = self.limits.max_watchlist_size;
         if watchlist.len() > max {
@@ -106,8 +77,6 @@ impl ConnectionContext {
         }
     }
 
-    /// Emit `pusher:error` 4009 then close the connection (fatal, no reconnect).
-    /// Matches soketi ws-handler (error frame then `ws.end(4009)`).
     fn fail_signin(&self, message: &str) {
         self.send_self(ServerEvent::Error(PusherError::new(4009, message)));
         self.send_self(ServerEvent::Close {

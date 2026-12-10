@@ -20,13 +20,6 @@
 //! Safe Rust — the crate root sets `#![deny(unsafe_code)]`; this module adds no
 //! `unsafe`.
 
-/// Effective CPU count from a cgroup v2 `cpu.max` line (`"<quota> <period>"`).
-///
-/// Returns `ceil(quota / period)` (round **up** — a 1.5-core quota is one full
-/// core plus part of another, so size for 2; matches Go 1.25's
-/// `GOMAXPROCS`-from-cgroup behaviour), floored at 1. A `quota` of `max` means
-/// unlimited → `None` (the caller falls back to the host CPU count). A missing
-/// period defaults to the cgroup default of 100000 µs.
 pub fn effective_cores_from_cpu_max(s: &str) -> Option<u64> {
     let mut it = s.split_whitespace();
     let quota = it.next()?;
@@ -41,8 +34,6 @@ pub fn effective_cores_from_cpu_max(s: &str) -> Option<u64> {
     Some(q.div_ceil(p).max(1)) // ceil, floor 1
 }
 
-/// Parse a cgroup **v2** memory limit file (`memory.max` / `memory.high`).
-/// `"max"` (the literal sentinel) means unlimited → `None`.
 pub fn mem_limit_v2(s: &str) -> Option<u64> {
     if s.trim() == "max" {
         None
@@ -51,9 +42,6 @@ pub fn mem_limit_v2(s: &str) -> Option<u64> {
     }
 }
 
-/// Parse a cgroup **v1** memory limit file (`memory.limit_in_bytes`). v1 reports
-/// "unlimited" as a huge near-`u64::MAX` sentinel rather than a word; treat any
-/// value `>= 2^62` as unlimited → `None`.
 pub fn mem_limit_v1(s: &str) -> Option<u64> {
     let v: u64 = s.trim().parse().ok()?;
     if v >= (1u64 << 62) {
@@ -63,18 +51,6 @@ pub fn mem_limit_v1(s: &str) -> Option<u64> {
     }
 }
 
-/// The usable memory **budget** from the effective memory envelope: the envelope
-/// minus an OS reserve of `max(1.5 GiB, 7%)` (Seastar's exact OS-reserve
-/// formula — a flat floor on small boxes, 7% on big), capped at half the
-/// envelope. Seastar's formula assumes a machine large enough that the flat
-/// 1.5 GiB floor is a minority of RAM, which breaks down twice on small hosts:
-/// at or below 1.5 GiB the floor alone meets or exceeds the whole envelope, so
-/// the budget saturates to 0 and silently disables every control it sizes
-/// (shedding, admission gates, the derived connection ceiling); between there
-/// and 3 GiB the budget stays positive but the floor still reserves more than
-/// half the envelope. Capping the reserve at half bounds both cases, so a small
-/// box keeps a proportionate, non-zero budget. Saturating so a zero envelope
-/// yields 0 rather than underflowing.
 pub fn memory_budget(effective_mem: u64) -> u64 {
     let reserve = (1536u64 << 20)
         .max(effective_mem * 7 / 100)
@@ -82,26 +58,10 @@ pub fn memory_budget(effective_mem: u64) -> u64 {
     effective_mem.saturating_sub(reserve)
 }
 
-/// Per-connection out-queue byte cap: `per_worker_budget / expected_conns`,
-/// clamped to `[256 KiB, 8 MiB]`. The floor is one large frame + headroom; the
-/// ceiling is the Redis-pubsub hard-limit class so one slow client can't hog
-/// memory. `expected_conns` is a config estimate, not a reservation — the cap is
-/// a per-connection ceiling, so over-estimating only shrinks it.
 pub fn per_conn_cap(per_worker_budget: u64, expected_conns: u64) -> u64 {
     (per_worker_budget / expected_conns.max(1)).clamp(256 << 10, 8 << 20)
 }
 
-/// Parse the `full avg10` value out of a Linux PSI memory-pressure block (cgroup
-/// v2 `memory.pressure` or `/proc/pressure/memory`) — SP10 §8.
-///
-/// A pressure block has two lines, e.g.
-/// ```text
-/// some avg10=0.00 avg60=0.00 avg300=0.00 total=0
-/// full avg10=12.34 avg60=5.00 avg300=1.00 total=123456
-/// ```
-/// This returns the `full` line's `avg10` (`12.34`) — the fraction of wall time
-/// in which **every** runnable task was stalled on memory, the signal the
-/// backstop reacts to. `None` if the block has no `full` line or it is malformed.
 pub fn psi_full_avg10(s: &str) -> Option<f64> {
     for line in s.lines() {
         let line = line.trim_start();
@@ -116,11 +76,6 @@ pub fn psi_full_avg10(s: &str) -> Option<f64> {
     None
 }
 
-/// The kernel PSI memory-pressure file to read (SP10 §8): cgroup v2
-/// `/sys/fs/cgroup/memory.pressure` when present, else the host
-/// `/proc/pressure/memory`. Returns the first path that exists, or `None` if PSI
-/// is unavailable on this host (kernel < 4.20 or `CONFIG_PSI` off) — the backstop
-/// then no-ops, leaving the budget factor pinned at full.
 pub fn psi_pressure_path() -> Option<&'static str> {
     pick_psi_path(
         std::path::Path::new(PSI_CGROUP_V2).exists(),
@@ -131,9 +86,6 @@ pub fn psi_pressure_path() -> Option<&'static str> {
 const PSI_CGROUP_V2: &str = "/sys/fs/cgroup/memory.pressure";
 const PSI_HOST: &str = "/proc/pressure/memory";
 
-/// Pure preference order behind [`psi_pressure_path`]: the cgroup v2 file wins
-/// when present (it scopes pressure to *this* container), the host file is the
-/// fallback, and neither means PSI is unavailable.
 fn pick_psi_path(cgroup_v2_exists: bool, host_exists: bool) -> Option<&'static str> {
     if cgroup_v2_exists {
         Some(PSI_CGROUP_V2)
@@ -144,24 +96,12 @@ fn pick_psi_path(cgroup_v2_exists: bool, host_exists: bool) -> Option<&'static s
     }
 }
 
-// ---- impure detectors (read real sysfs/procfs) -------------------------------
-
-/// Number of worker reactors to spawn: `available_parallelism()`, which is
-/// already cgroup-aware (it reads `sched_getaffinity` + cgroup `cpu.max` /
-/// v1 quota/period and returns the min, never 0). Falls back to 1 if the OS
-/// won't report it. `PYLON_WORKERS` overrides this upstream.
 pub fn detect_workers() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
 }
 
-/// The effective memory envelope: `min(host MemTotal, cgroup memory limit)`.
-/// Reads `/proc/meminfo` for the host figure and the cgroup memory file for the
-/// container cap (v2 vs v1 detected by the presence of
-/// `/sys/fs/cgroup/cgroup.controllers`; v2 takes `min(memory.max, memory.high)`).
-/// Any read/parse failure falls back to the host figure alone; if even the host
-/// figure is unavailable, returns a conservative 1 GiB so sizing never yields 0.
 pub fn detect_effective_mem() -> u64 {
     let host = std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -175,11 +115,9 @@ pub fn detect_effective_mem() -> u64 {
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// Parse `MemTotal` (in kB) out of `/proc/meminfo`'s contents → bytes.
 fn meminfo_memtotal(s: &str) -> Option<u64> {
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            // "MemTotal:       16318864 kB"
             let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
             return Some(kb * 1024);
         }
@@ -187,29 +125,52 @@ fn meminfo_memtotal(s: &str) -> Option<u64> {
     None
 }
 
-/// The cgroup memory limit under `root` (the real mount is
-/// [`CGROUP_ROOT`]; tests pass a synthetic tree), or `None` if unlimited /
-/// unreadable. cgroup **v2** is detected by the presence of
-/// `<root>/cgroup.controllers` and takes `min(memory.max, memory.high)`;
-/// otherwise the cgroup **v1** `<root>/memory/memory.limit_in_bytes` (huge
-/// sentinel = unlimited) is consulted.
+fn proc_self_cgroup_v2_relpath() -> Option<String> {
+    let contents = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    for line in contents.lines() {
+        if let Some(rel) = line.strip_prefix("0::") {
+            let trimmed = rel.trim().trim_start_matches('/');
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn cgroup_v2_dir_limit(dir: &std::path::Path) -> Option<u64> {
+    let max = std::fs::read_to_string(dir.join("memory.max"))
+        .ok()
+        .and_then(|s| mem_limit_v2(&s));
+    let high = std::fs::read_to_string(dir.join("memory.high"))
+        .ok()
+        .and_then(|s| mem_limit_v2(&s));
+    match (max, high) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 fn cgroup_mem_limit(root: &std::path::Path) -> Option<u64> {
     if root.join("cgroup.controllers").exists() {
-        // cgroup v2: min of memory.max and memory.high (each `max` = no limit).
-        let max = std::fs::read_to_string(root.join("memory.max"))
-            .ok()
-            .and_then(|s| mem_limit_v2(&s));
-        let high = std::fs::read_to_string(root.join("memory.high"))
-            .ok()
-            .and_then(|s| mem_limit_v2(&s));
-        match (max, high) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let mut best = cgroup_v2_dir_limit(root);
+        if root == std::path::Path::new(CGROUP_ROOT) {
+            if let Some(rel) = proc_self_cgroup_v2_relpath() {
+                if !rel.is_empty() {
+                    let mut cur = root.join(rel);
+                    while cur.starts_with(root) && cur != root {
+                        if let Some(lim) = cgroup_v2_dir_limit(&cur) {
+                            best = Some(best.map_or(lim, |b| b.min(lim)));
+                        }
+                        if !cur.pop() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
+        best
     } else {
-        // cgroup v1.
         std::fs::read_to_string(root.join("memory/memory.limit_in_bytes"))
             .ok()
             .and_then(|s| mem_limit_v1(&s))

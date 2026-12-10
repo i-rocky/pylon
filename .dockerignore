@@ -43,5 +43,5 @@ deploy/
 # Test data / fixtures (if any)
 tests/fixtures/
 
-# Scripts (runtime binary only)
-scripts/
+# Workspace tooling (runtime binary only)
+xtask/

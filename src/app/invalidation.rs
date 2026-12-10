@@ -3,17 +3,20 @@ use fred::interfaces::PubsubInterface;
 use fred::prelude::*;
 use std::sync::Arc;
 
-/// Cross-node app-cache invalidation over Redis pub/sub.
 pub struct AppInvalidator {
     publish_pool: Pool,
+    channel: String,
+    sub_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AppInvalidator {
+    fn drop(&mut self) {
+        self.sub_task.abort();
+    }
 }
 
 pub const INVALIDATE_CHANNEL: &str = "pylon:app:invalidate";
 
-/// The invalidation action. `Refresh` (config/secret change) evicts cache only;
-/// `Remove` (disabled/deleted) additionally force-closes connections + reclaims
-/// the per-app counter. `#[serde(default)]` on the field + `#[default] Refresh`
-/// means any legacy/blank message degrades to the SAFE (non-destructive) action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InvalidateAction {
@@ -31,11 +34,20 @@ struct InvalidateMsg {
 }
 
 impl AppInvalidator {
-    /// Connect to `url`, subscribe to the invalidation channel (dispatching each
-    /// message through `purger`), and return a handle that can publish
-    /// invalidations.
     pub async fn spawn(url: &str, purger: Arc<AppPurger>) -> anyhow::Result<Arc<Self>> {
-        // `max_attempts = 0` means retry forever; min 100ms, max 30s, base 2.
+        Self::spawn_with_prefix(url, "pylon", purger).await
+    }
+
+    pub async fn spawn_with_prefix(
+        url: &str,
+        prefix: &str,
+        purger: Arc<AppPurger>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let channel = if prefix.is_empty() || prefix == "pylon" {
+            INVALIDATE_CHANNEL.to_string()
+        } else {
+            format!("{prefix}:app:invalidate")
+        };
         let policy = ReconnectPolicy::new_exponential(0, 100, 30_000, 2);
         let mut builder = Builder::from_config(Config::from_url(url)?);
         builder.set_policy(policy);
@@ -45,12 +57,10 @@ impl AppInvalidator {
 
         let sub = builder.build_subscriber_client()?;
         sub.init().await?;
-        // Keep the resubscribe task handle so it isn't dropped (which would stop it).
         let _mgr = sub.manage_subscriptions();
-        sub.subscribe(INVALIDATE_CHANNEL).await?;
+        sub.subscribe(&channel).await?;
         let mut rx = sub.message_rx();
-        tokio::spawn(async move {
-            // hold `sub` and `_mgr` for the task's lifetime so the subscription stays open
+        let sub_task = tokio::spawn(async move {
             let _sub = sub;
             let _sub_mgr = _mgr;
             loop {
@@ -82,7 +92,11 @@ impl AppInvalidator {
                 }
             }
         });
-        Ok(Arc::new(Self { publish_pool }))
+        Ok(Arc::new(Self {
+            publish_pool,
+            channel,
+            sub_task,
+        }))
     }
 
     pub async fn publish(
@@ -99,7 +113,7 @@ impl AppInvalidator {
         let _: () = self
             .publish_pool
             .next()
-            .publish(INVALIDATE_CHANNEL, payload)
+            .publish(&self.channel, payload)
             .await?;
         Ok(())
     }

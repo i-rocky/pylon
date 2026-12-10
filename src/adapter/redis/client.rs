@@ -1,24 +1,10 @@
-//! fred v10 client wiring for the Redis adapter.
-//!
-//! Holds the command pool (one [`Pool`] of `pool_size` connections) used for all
-//! ordinary commands + PUBLISH, and a dedicated [`SubscriberClient`] for the
-//! pub/sub side, plus the task that re-subscribes it after a reconnect. That task's
-//! [`JoinHandle`] is kept alive — dropping it would leave the node deaf to every
-//! cross-node channel after the next reconnect.
-
 use fred::clients::{Pool, SubscriberClient};
 use fred::error::Error as FredError;
 use fred::prelude::*;
 use fred::types::scripts::Script;
+use std::time::Duration;
 use tokio::task::JoinHandle;
 
-/// Publish `payload` on a Pylon pub/sub channel (`msg` / `usermsg` / `watch`),
-/// honoring the `PYLON_REDIS_SHARDED_PUBSUB` flag: Redis 7 `SPUBLISH` when set,
-/// ordinary `PUBLISH` otherwise. The two commands address SEPARATE namespaces —
-/// `SPUBLISH` reaches only `SSUBSCRIBE`rs, `PUBLISH` only `SUBSCRIBE`rs — so
-/// every node of a cluster must run with the same flag. Returns the underlying
-/// result; the per-site error handling (log + keep going, never fatal) stays at
-/// the call sites.
 pub(crate) async fn publish_channel(
     pool: &Pool,
     channel: &str,
@@ -36,29 +22,29 @@ pub(crate) async fn publish_channel(
     }
 }
 
-/// The connected fred clients for one Redis adapter instance.
 pub struct RedisClients {
-    /// Connection pool for ordinary commands and PUBLISH.
     pub pool: Pool,
-    /// Dedicated subscriber client for the pub/sub fan-in.
     pub sub: SubscriberClient,
-    /// Background task that re-subscribes the subscriber after a reconnect.
-    /// Kept alive for the lifetime of the adapter — never `.await`ed.
     pub sub_manager: JoinHandle<()>,
 }
 
 impl RedisClients {
-    /// Connect to Redis at `redis_url` with a pool of `pool_size` connections.
-    ///
-    /// Uses an exponential reconnect policy (min 100ms, max 30s, base 2,
-    /// unlimited attempts). Initializes both the pool and the subscriber, and
-    /// spawns the subscriber's resubscribe-on-reconnect task.
     pub async fn connect(redis_url: &str, pool_size: u32) -> anyhow::Result<RedisClients> {
         let config = Config::from_url(redis_url)?;
         let policy = ReconnectPolicy::new_exponential(0, 100, 30_000, 2);
+        let conn_cfg = ConnectionConfig {
+            connection_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let perf_cfg = PerformanceConfig {
+            default_command_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
 
         let mut builder = Builder::from_config(config);
         builder.set_policy(policy);
+        builder.set_connection_config(conn_cfg);
+        builder.set_performance_config(perf_cfg);
 
         let pool = builder.build_pool(pool_size as usize)?;
         let sub = builder.build_subscriber_client()?;
@@ -76,25 +62,9 @@ impl RedisClients {
     }
 }
 
-/// Re-issue every subscription the client tracks after each reconnect, ONE key at a
-/// time, logging and continuing past a failure.
-///
-/// fred's own [`SubscriberClient::manage_subscriptions`] cannot do this job. Its
-/// `resubscribe_all` opens by replaying the tracked ordinary-channel and pattern sets
-/// verbatim — and under `PYLON_REDIS_SHARDED_PUBSUB` both are empty by construction,
-/// since pylon then subscribes exclusively with `SSUBSCRIBE`. fred still builds and
-/// writes those two commands, so Redis answers a zero-argument `SUBSCRIBE` and
-/// `PSUBSCRIBE` with errors. Neither command is response-tracked (fred resolves them
-/// locally and buffers nothing), while the `SSUBSCRIBE`s that follow are, so a stray
-/// error frame is handed to an in-flight shard resubscribe and the `?` abandons every
-/// remaining hash-slot group. The node comes back subscribed to a fraction of its
-/// keys — no `msg`, no `usermsg`, no `watch` for the rest — while it keeps publishing
-/// normally and its `redis_connected` gauge reads healthy.
 async fn resubscribe_on_reconnect(sub: SubscriberClient) {
     let mut reconnects = sub.reconnect_rx();
     loop {
-        // A lagged receiver missed reconnect events, which is all the more reason to
-        // re-assert the subscriptions; only a closed channel ends the task.
         if let Err(tokio::sync::broadcast::error::RecvError::Closed) = reconnects.recv().await {
             return;
         }
@@ -119,23 +89,6 @@ fn log_resubscribe(result: Result<(), FredError>, channel: &str) {
     }
 }
 
-/// MEMBERSHIP JOIN script, shared by a channel subscribe (`occ` + `chans`) and a
-/// user signin (`usr` + `users`) — the two membership hashes have the same shape,
-/// the same TTL backstop and the same app-level enumeration index, so they take
-/// the same program. Records the connection's token, refreshes the hash's
-/// whole-key TTL backstop, indexes the hash's subject, and returns the new `HLEN`
-/// (the authoritative cluster-wide count).
-///
-/// The `SADD` is unconditional rather than gated on the cluster 0→1 edge. For a
-/// channel that index entry IS the CAS the single cluster-wide `channel_vacated`
-/// is won on ([`UNSUBSCRIBE_LUA`]), and for a user it is the sweeper's only
-/// enumeration of who is signed in; an entry lost while the subject stayed
-/// occupied — a Redis restart, a dropped bridge command, a sweeper false-reap —
-/// would silence both for good. Every join re-asserts it instead.
-///
-/// `KEYS[1]` = membership hash (`occ` / `usr`), `KEYS[2]` = index set
-/// (`chans` / `users`). `ARGV[1]` = member_token, `ARGV[2]` = expire_at_ms,
-/// `ARGV[3]` = key_ttl_secs, `ARGV[4]` = index member (channel / user_id).
 const MEMBERSHIP_JOIN_LUA: &str = r#"
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('EXPIRE', KEYS[1], ARGV[3])
@@ -143,17 +96,6 @@ redis.call('SADD', KEYS[2], ARGV[4])
 return redis.call('HLEN', KEYS[1])
 "#;
 
-/// UNSUBSCRIBE membership script. Removes this member from the occupancy hash and
-/// — on the cluster 1→0 edge — deletes the now-empty hash and de-indexes the
-/// channel. Returns `{ remaining_count, won }`: the remaining `HLEN` (the
-/// authoritative cluster-wide count) plus the VACATE CAS flag — `won == 1` iff
-/// THIS call's `SREM` actually removed the channel from the `chans` index, i.e.
-/// this caller owns the single cluster-wide `channel_vacated` emission right
-/// (see [`VACATE_LUA`]; Redis serializes scripts, so exactly one of the two
-/// vacating writers can ever observe `SREM == 1`).
-///
-/// `KEYS[1]` = occ hash, `KEYS[2]` = chans set.
-/// `ARGV[1]` = member_token, `ARGV[2]` = channel.
 const UNSUBSCRIBE_LUA: &str = r#"
 redis.call('HDEL', KEYS[1], ARGV[1])
 local count = redis.call('HLEN', KEYS[1])
@@ -165,23 +107,6 @@ end
 return {count, won}
 "#;
 
-/// VACATE CAS script (the sweeper's orphan reclaim). With the occ hash empty (or
-/// already gone) it DELs the hash and `SREM`s the channel from the `chans` index;
-/// the caller whose SREM actually removed the entry owns the single cluster-wide
-/// `channel_vacated`. A member that (re-)appeared, or an entry another writer
-/// (the last-unsubscribe's [`UNSUBSCRIBE_LUA`]) already removed, yields `won == 0`.
-///
-/// That same winner DRAINS the channel's presence side-tables in the same script,
-/// returning every user still on the roster — each owed one `member_removed`. The
-/// roster is read BEFORE the de-index, since a channel removed from `chans` is
-/// unreachable by the sweeper from then on. Doing both under one script is what stops
-/// the side-tables outliving the membership they describe, and keeps the drain on the
-/// single winner rather than every racing sweeper.
-///
-/// `KEYS[1]` = occ hash, `KEYS[2]` = chans set, `KEYS[3]` = presusers,
-/// `KEYS[4]` = presinfo, `KEYS[5]` = presmembers, `KEYS[6]` = presseats.
-/// `ARGV[1]` = channel.
-/// Returns `{won, drained_user_ids}`; a non-presence channel drains empty.
 const VACATE_LUA: &str = r#"
 if redis.call('HLEN', KEYS[1]) ~= 0 then return {0, {}} end
 local roster = redis.call('HKEYS', KEYS[3])
@@ -191,23 +116,6 @@ redis.call('DEL', KEYS[3], KEYS[4], KEYS[5], KEYS[6])
 return {1, roster}
 "#;
 
-/// Re-seat helper, prepended to the two scripts that retire ONE presence connection
-/// of a user who may still have others: the live [`PRESENCE_LEAVE_LUA`] and the
-/// sweeper's [`REAP_MEMBER_LUA`]. It points `presinfo[user]` at the `user_info` of
-/// that user's OLDEST connection still in `presmembers` — the cluster twin of
-/// `ChannelState::reseat_user_info`, so a clustered roster advertises exactly what
-/// a single-node one does instead of the first writer's value forever.
-///
-/// Liveness comes from `presmembers`, never from `presseats`: a seat whose token has
-/// gone is dropped rather than seated, which is also how a seat left behind by a
-/// writer that predates `presseats` is collected. A user with no seat recorded at all
-/// keeps whatever `presinfo` already holds — the pre-`presseats` behaviour, and what
-/// a mixed fleet degrades to for as long as the oldest connection belongs to a node
-/// that records no seats.
-///
-/// It runs inside the caller's script, so choosing the survivor and installing it are
-/// one indivisible step against every racing join, leave and reap — the same reason
-/// the cap and vacate verdicts live in their scripts.
 const RESEAT_LUA: &str = r#"
 local function reseat(members, info, seats, user)
   local packed = redis.call('HGET', seats, user)
@@ -229,22 +137,6 @@ local function reseat(members, info, seats, user)
 end
 "#;
 
-/// PRESENCE_JOIN. Decides the cluster-wide distinct-user cap and, when the join is
-/// admitted, records this connection's member, bumps the user's cluster-wide connection
-/// refcount and on the 0→1 user edge stores the user_info for the roster.
-///
-/// Deciding the cap HERE is what makes it a real ceiling: Redis serializes scripts, so a
-/// new distinct user is weighed against `HLEN presusers` and committed in one indivisible
-/// step. Split across a probe and a later write, two nodes admitting concurrently both
-/// read room and both commit.
-///
-/// Returns `-1` when the cap rejected the join — nothing was written — else the user's new
-/// refcount (`1` means first_for_user → emit member_added). Negative `ARGV[4]` = uncapped.
-///
-/// The seat appended to `presseats` is what lets a later leave re-seat the roster
-/// ([`RESEAT_LUA`]); Redis serializes scripts, so append order IS cluster join order.
-/// KEYS\[1\]=presusers KEYS\[2\]=presinfo KEYS\[3\]=presmembers KEYS\[4\]=presseats
-/// ARGV\[1\]=user_id ARGV\[2\]=user_info ARGV\[3\]=member_token ARGV\[4\]=max_members
 const PRESENCE_JOIN_LUA: &str = r#"
 local cap = tonumber(ARGV[4])
 if cap >= 0
@@ -260,14 +152,10 @@ if conn == 1 then redis.call('HSET', KEYS[2], ARGV[1], ARGV[2]) end
 return conn
 "#;
 
-/// PRESENCE_LEAVE. Drops this connection's member and decrements the user's refcount;
-/// on the →0 user edge removes the user from presusers + presinfo + presseats, and
-/// otherwise re-seats the survivors' roster entry ([`RESEAT_LUA`]). Returns the
-/// remaining refcount (== 0 means last_for_user → emit member_removed).
-/// KEYS\[1\]=presusers KEYS\[2\]=presinfo KEYS\[3\]=presmembers KEYS\[4\]=presseats
-/// ARGV\[1\]=user_id ARGV\[2\]=member_token
 const PRESENCE_LEAVE_LUA: &str = r#"
-redis.call('HDEL', KEYS[3], ARGV[2])
+if redis.call('HDEL', KEYS[3], ARGV[2]) == 0 then
+  return -1
+end
 local conn = redis.call('HINCRBY', KEYS[1], ARGV[1], -1)
 if conn <= 0 then
   redis.call('HDEL', KEYS[1], ARGV[1])
@@ -279,19 +167,6 @@ end
 return conn
 "#;
 
-/// REAP_MEMBER CAS script (the sweeper's stale-connection reap). Resolves the stale
-/// `member_token` to its user and either takes that user's refcount to EXACTLY 0 —
-/// de-indexing it from `presusers` + `presinfo` and returning `won == 1`, the single
-/// cluster-wide `member_removed` emission right — or applies a plain decrement and
-/// returns `won == 0`. A token already gone, or a refcount already at/below 0, is
-/// still garbage-collected but never re-emits: that edge was taken and announced by
-/// another writer. Redis serializes scripts, so exactly one of this and the live
-/// [`PRESENCE_LEAVE_LUA`] can observe the 1→0 edge — and after a reap win the racing
-/// live leave sees −1, not 0.
-///
-/// Returns `{user_id, remaining, won}` (`user_id` is `''` when the token was absent).
-/// KEYS\[1\]=presusers KEYS\[2\]=presinfo KEYS\[3\]=presmembers KEYS\[4\]=presseats
-/// ARGV\[1\]=member_token
 const REAP_MEMBER_LUA: &str = r#"
 local user_id = redis.call('HGET', KEYS[3], ARGV[1])
 if not user_id then return {'', 0, 0} end
@@ -353,29 +228,17 @@ if redis.call('SREM', KEYS[2], ARGV[2]) == 0 then return {0, ''} end
 return {1, dead_node}
 "#;
 
-/// USER_SIGNOUT. Removes this connection's binding token and — on the cluster 1→0
-/// user edge — deletes the now-empty hash and de-indexes the user. Returns the
-/// remaining `HLEN` (authoritative cluster-wide connection count).
-///
-/// `KEYS[1]` = usr hash, `KEYS[2]` = users set.
-/// `ARGV[1]` = member_token, `ARGV[2]` = user_id.
 const USER_SIGNOUT_LUA: &str = r#"
 redis.call('HDEL', KEYS[1], ARGV[1])
 local conn = redis.call('HLEN', KEYS[1])
-if conn <= 0 then redis.call('DEL', KEYS[1]); redis.call('SREM', KEYS[2], ARGV[2]) end
-return conn
+local won = 0
+if conn <= 0 then
+  redis.call('DEL', KEYS[1])
+  won = redis.call('SREM', KEYS[2], ARGV[2])
+end
+return {conn, won}
 "#;
 
-/// APP ADMIT: the cluster-wide per-app capacity gate.
-/// Atomically checks the CLUSTER count (`appconns`) against the app's capacity
-/// and, when there is room, takes one unit there AND on the admitting node's
-/// own per-app hash (which also re-arms that hash's TTL backstop). Returns `1`
-/// when admitted, `0` when the app is at capacity (no state changed).
-/// `capacity <= 0` means unlimited: the check is skipped but the unit is still
-/// recorded, so every admitted connection has exactly one matching release.
-///
-/// `KEYS[1]` = appconns hash, `KEYS[2]` = nodeconns:{node} hash.
-/// `ARGV[1]` = app_id, `ARGV[2]` = capacity, `ARGV[3]` = nodeconns ttl_secs.
 const ADMIT_APP_LUA: &str = r#"
 local cap = tonumber(ARGV[2])
 if cap ~= nil and cap > 0 then
@@ -388,16 +251,6 @@ redis.call('EXPIRE', KEYS[2], ARGV[3])
 return 1
 "#;
 
-/// APP RELEASE: floor-0 give-back of one unit on both the node's per-app hash and
-/// the cluster total — never negative. The node guard is an aggregate backstop, not
-/// per-connection: it stops this node's releases from driving the cluster total
-/// below the units this node holds in total, but on a node holding units for the
-/// app it cannot recognise a release that matches no admission. Matching release to
-/// admission is the caller's job (`Session::cluster_admitted`). Fields that reach 0
-/// are HDEL'd so the hashes stay tidy. Returns the remaining cluster total.
-///
-/// `KEYS[1]` = appconns hash, `KEYS[2]` = nodeconns:{node} hash.
-/// `ARGV[1]` = app_id.
 const RELEASE_APP_LUA: &str = r#"
 local node = redis.call('HINCRBY', KEYS[2], ARGV[1], -1)
 if node < 0 then
@@ -410,16 +263,6 @@ if total <= 0 then redis.call('HDEL', KEYS[1], ARGV[1]) end
 return total
 "#;
 
-/// DEAD-NODE RECLAIM (run by the sweeper): subtract a dead node's per-app counts
-/// from the cluster totals, floored at 0 per app (never negative), then delete the
-/// dead node's hash. One script = the whole read-subtract-delete decision is atomic,
-/// so it cannot straddle a concurrent admission. Returns the number of apps
-/// reclaimed, or `-1` when the node's liveness key is back — the sweeper's own
-/// `EXISTS` probe and this call are separate round trips, and a node that
-/// re-advertised in between is alive and still holds every unit on its hash.
-///
-/// `KEYS[1]` = appconns hash, `KEYS[2]` = nodeconns:{dead_node} hash,
-/// `KEYS[3]` = node:{dead_node} liveness key.
 const RECLAIM_NODE_LUA: &str = r#"
 if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
 local counts = redis.call('HGETALL', KEYS[2])
@@ -437,20 +280,6 @@ redis.call('DEL', KEYS[2])
 return math.floor(#counts / 2)
 "#;
 
-/// NODE CAPACITY RE-SEED (run by the node heartbeat when its `nodeconns` hash has
-/// gone): write this node's live per-app counts back onto its hash and rebuild each
-/// of those apps' cluster total as `Σ nodeconns[node][app]` over the `nodes` set.
-///
-/// Recomputing the sum — rather than adding the live counts back — is what makes the
-/// repair correct for BOTH ways the hash can vanish. A plain TTL lapse leaves this
-/// node's units in `appconns` (adding them again would double-count); a dead-node
-/// reclaim subtracted them (leaving them out under-counts forever). The sum is the
-/// invariant both cases must land on, and Redis serializes the script, so it cannot
-/// straddle a concurrent admission on another node.
-///
-/// `KEYS[1]` = appconns hash, `KEYS[2]` = this node's nodeconns hash, `KEYS[3]` = nodes
-/// set. `ARGV[1]` = nodeconns key prefix, `ARGV[2]` = this node id, `ARGV[3]` = nodeconns
-/// ttl_secs, `ARGV[4..]` = app/count pairs. Returns the number of apps re-seeded.
 const RESEED_NODE_CAPACITY_LUA: &str = r#"
 for i = 4, #ARGV, 2 do
   redis.call('HSET', KEYS[2], ARGV[i], ARGV[i + 1])
@@ -469,49 +298,22 @@ end
 return math.floor((#ARGV - 3) / 2)
 "#;
 
-/// The membership/presence Lua scripts, compiled (SHA-1 hashed) at adapter build
-/// time. `Script::from_lua` is purely local — no Redis round-trip — and the scripts
-/// are loaded lazily on first use via `evalsha_with_reload`'s NOSCRIPT fallback.
 pub struct Scripts {
-    /// Records one connection in a membership hash, re-arms that hash's TTL
-    /// backstop, indexes its subject, and returns the new cluster-wide count.
-    /// Drives BOTH the channel subscribe and the user signin.
     pub membership_join: Script,
-    /// Removes a member and returns `{remaining cluster-wide count, vacate-CAS won}`.
     pub unsubscribe: Script,
-    /// The sweeper's atomic vacate: returns `{won, drained_user_ids}` — `won == 1`
-    /// iff THIS call's SREM removed the chans entry, in which case it also drained
-    /// the presence side-tables and each returned user is owed a `member_removed`.
     pub vacate: Script,
-    /// Decides the cluster-wide presence cap and, on admission, records the join.
     pub presence_join: Script,
-    /// Records a presence leave and returns the user's remaining connection refcount.
     pub presence_leave: Script,
-    /// The sweeper's atomic member reap: returns `{user_id, remaining, won}` —
-    /// `won == 1` iff THIS call took the user's refcount to exactly 0 and owns
-    /// the single `member_removed` emission right.
     pub reap_member: Script,
-    /// The sweeper's atomic user-binding reap: returns `{won, dead_node}` — `won == 1`
-    /// iff THIS call de-indexed the user and owns the single `WatchOffline` emission
-    /// right.
     pub user_reap: Script,
-    /// Records a user signout and returns the user's remaining cluster connection count.
     pub user_signout: Script,
-    /// Cluster-wide per-app capacity gate: returns 1 when admitted (unit taken
-    /// on both hashes), 0 when the app is at capacity.
     pub admit_app: Script,
-    /// Floor-0, node-guarded give-back of one per-app unit on both hashes.
     pub release_app: Script,
-    /// Sweeper's dead-node reclaim: subtracts a dead node's per-app counts from
-    /// the cluster totals (floored at 0) and deletes its hash.
     pub reclaim_node: Script,
-    /// Heartbeat's capacity self-heal: re-seeds this node's per-app hash from the
-    /// live counts and rebuilds each app's cluster total from every node's hash.
     pub reseed_node_capacity: Script,
 }
 
 impl Scripts {
-    /// Compile the membership scripts. No Redis access — just SHA-1 hashing.
     pub fn new() -> Self {
         Self {
             membership_join: Script::from_lua(MEMBERSHIP_JOIN_LUA),

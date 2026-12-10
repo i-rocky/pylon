@@ -17,12 +17,6 @@ use fred::types::Message;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-/// Subscribe the node's subscriber client to a Pylon pub/sub channel, honoring
-/// the `PYLON_REDIS_SHARDED_PUBSUB` flag: Redis 7 `SSUBSCRIBE` (sharded pub/sub —
-/// the channel's traffic is routed to and fan-out stays on the slot-owning shard)
-/// when enabled, ordinary `SUBSCRIBE` otherwise. The two modes are SEPARATE
-/// namespaces server-side, so every node of a cluster must run with the same
-/// flag. Error handling stays at the call sites (log + keep going, never fatal).
 pub(crate) async fn sub_channel(
     sub: &SubscriberClient,
     channel: String,
@@ -35,7 +29,6 @@ pub(crate) async fn sub_channel(
     }
 }
 
-/// Teardown twin of [`sub_channel`]: `SUNSUBSCRIBE` vs `UNSUBSCRIBE`.
 pub(crate) async fn unsub_channel(
     sub: &SubscriberClient,
     channel: String,
@@ -48,14 +41,6 @@ pub(crate) async fn unsub_channel(
     }
 }
 
-/// Consume the subscriber's message stream forever, fanning each remote broadcast
-/// out to this node's local sockets.
-///
-/// The stream is a single collapsed `tokio::sync::broadcast` channel shared across
-/// every Redis pub/sub subscription on this node, so the loop must read every
-/// message and route by the envelope's `(app, channel)` — it cannot assume the
-/// fred channel name. Messages we published ourselves are dropped (`is_from`); a
-/// lagged receiver is logged and we keep going; a closed receiver ends the loop.
 pub async fn receive_loop(
     mut rx: broadcast::Receiver<Message>,
     local: Arc<LocalAdapter>,
@@ -64,9 +49,6 @@ pub async fn receive_loop(
     loop {
         match rx.recv().await {
             Ok(msg) => {
-                // The publisher sends the envelope JSON as a UTF-8 string, so the
-                // received value comes back as a (bytes-backed) string. Pull it
-                // out and decode; skip anything that isn't a well-formed envelope.
                 let payload = match msg.value.into_string() {
                     Some(s) => s,
                     None => continue,
@@ -75,26 +57,15 @@ pub async fn receive_loop(
                     Ok(e) => e,
                     Err(_) => continue,
                 };
-                // Self-dedup: this node already delivered locally + published; its
-                // own echo must not be re-delivered.
                 if env.is_from(&node_id) {
                     continue;
                 }
-                // Route by kind. For user-directed kinds, `env.channel` carries
-                // the target `user_id` rather than a channel name.
                 match env.kind {
                     EnvelopeKind::Broadcast => {
-                        // The envelope carries the finished v7 frame — preferring
-                        // the additive `frame_b64` (F16; base64 of the raw frame
-                        // bytes, no JSON string escaping on either end) and
-                        // falling back to the legacy `event` JSON string, so
-                        // mixed-version clusters relay in both directions.
                         let frame = match env.frame() {
                             Some(f) => f,
                             None => continue,
                         };
-                        // Honour `except` even on the relaying node (usually a no-op:
-                        // the excepted socket lives on the originating node).
                         let except = env.except.as_deref().map(SocketId::from_raw);
                         if let Err(e) = local
                             .broadcast(&env.app, &env.channel, ServerEvent::Raw(frame), except)

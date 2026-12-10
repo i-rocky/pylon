@@ -1,8 +1,3 @@
-//! `AppPurger`: the end-to-end "make a removed app leave zero footprint" action.
-//! Driven by the `remove` invalidation message and the sweep backstop. `refresh`
-//! is the config/secret-change action (cache eviction only); `purge` is the
-//! remove/disable action (close conns + reclaim counter + evict cache).
-
 use crate::adapter::app_registry::AppRegistry;
 use crate::adapter::Adapter;
 use crate::app::cache::CachingAppManager;
@@ -12,9 +7,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Owns the three structures a remove must reclaim node-locally. Built once in
-/// `main.rs` (DB-backed cache paths only) and shared by the invalidation
-/// subscriber and the sweep backstop.
 pub struct AppPurger {
     adapter: Arc<dyn Adapter>,
     conn_counts: Arc<DashMap<String, Arc<AtomicUsize>>>,
@@ -34,24 +26,10 @@ impl AppPurger {
         }
     }
 
-    /// Config/secret changed: evict the cache only (TTL backstop bounds staleness;
-    /// the next lookup re-fetches). Connections stay up.
     pub async fn refresh(&self, id: &str, key: &str) {
         self.cache.invalidate(id, key).await;
     }
 
-    /// App removed/disabled: evict the cache FIRST, then force-close every
-    /// connection (4009) and reclaim the per-app counter. In cluster mode the
-    /// composing `RedisAdapter::purge_app` already SREM'd `{prefix}:apps`.
-    ///
-    /// Cache-first ordering is deliberate: once the L1/L2 entry is gone, any new
-    /// connect for this app re-fetches the (uncached) driver — which answers
-    /// `Disabled`/`NotFound` for a removed/disabled app — and is rejected at
-    /// `by_key` rather
-    /// than establishing against a stale-positive cache entry and surviving the
-    /// drain. The only residual window is a connect that already passed `by_key`
-    /// (cache hit) but registers in `AppRegistry` after the drain; that bounded
-    /// straggler is the sweep backstop's + TTL's job, by design.
     pub async fn purge(&self, id: &str, key: &str) {
         self.cache.invalidate(id, key).await;
         self.adapter.purge_app(id).await;
@@ -59,16 +37,6 @@ impl AppPurger {
     }
 }
 
-/// One sweep pass: for each distinct connected app, query the AUTHORITATIVE
-/// (uncached) driver by id. Anything but `Found` ⇒ the app is gone/disabled ⇒
-/// purge it. `Found` ⇒ live, skip. `Err` ⇒ backend trouble, LOG + skip (an
-/// outage must never evict a live app). Returns the number of apps purged this
-/// pass.
-///
-/// The app key needed for cache eviction is resolved from the still-warm cache
-/// (`cache.by_id`) BEFORE purging; if the cache no longer holds it the id-keyed
-/// L1/L2 eviction still runs and the key alias falls back to TTL. The `cache`
-/// lookup here is the only place the key is recoverable for an already-removed app.
 pub(crate) async fn sweep_once(
     app_registry: &Arc<AppRegistry>,
     driver: &Arc<dyn AppManager>,
@@ -77,9 +45,6 @@ pub(crate) async fn sweep_once(
 ) -> usize {
     let mut purged = 0usize;
     for id in app_registry.connected_app_ids() {
-        // Resolve the key from the warm cache BEFORE the driver verdict (a removed
-        // app returns no App, so we couldn't learn its key afterwards). Empty key
-        // ⇒ id-keyed eviction only (key alias falls back to TTL); never blocks.
         let key = match cache.by_id(&id).await {
             Ok(crate::app::AppLookup::Found(a)) => a.key.clone(),
             _ => String::new(),
@@ -98,7 +63,6 @@ pub(crate) async fn sweep_once(
     purged
 }
 
-/// Spawn the low-frequency sweep loop. Off when `interval_secs == 0`.
 pub fn spawn_sweep(
     interval_secs: u64,
     app_registry: Arc<AppRegistry>,

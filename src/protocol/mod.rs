@@ -12,16 +12,6 @@ use error::PusherError;
 pub const MIN_PROTOCOL: u8 = 7;
 pub const MAX_PROTOCOL: u8 = 7;
 
-/// Pick a codec for the connection's `?protocol=` / `?version=` params.
-///
-/// Per the Pusher protocol spec, `?protocol=` is authoritative when present:
-/// parseable + supported → that codec, unparseable → 4006 ("Invalid version
-/// string format"), parseable but unsupported → 4007. When `?protocol=` is
-/// absent the server *infers* the protocol from the `?version=` library
-/// version's major ("7.4.1" → 7; kept for legacy JS clients); a malformed
-/// `version` string is a 4006. With neither param, strict mode answers 4008
-/// ("No protocol version supplied") while lenient mode defaults to the latest
-/// supported protocol.
 pub fn negotiate(
     protocol: Option<&str>,
     version: Option<&str>,
@@ -45,11 +35,21 @@ pub fn negotiate(
     }
 }
 
-/// The major component of a library version string ("7.4.1" → 7), parsed
-/// wide (u32) so an out-of-range-but-well-formed major lands on 4007
-/// (unsupported) rather than 4006 (malformed).
 fn major_of(version: &str) -> Option<u32> {
-    version.split('.').next().unwrap_or_default().parse().ok()
+    if version.is_empty() {
+        return None;
+    }
+    let mut parts = version.split('.');
+    let first = parts.next()?;
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    first.parse().ok()
 }
 
 fn supported_or_4007(major: u32) -> Result<Box<dyn Codec>, PusherError> {
@@ -60,7 +60,6 @@ fn supported_or_4007(major: u32) -> Result<Box<dyn Codec>, PusherError> {
     }
 }
 
-/// The single extension point for new protocol versions.
 fn codec_for(_version: u8) -> Box<dyn Codec> {
     Box::new(v7::V7Codec)
 }

@@ -1,16 +1,10 @@
-//! The `User` domain: a connection's signed-in identity, parsed from the
-//! `user_data` JSON string a client sends with `pusher:signin`.
-
 use serde_json::Value;
 
 pub mod registry;
 
-/// A connection's authenticated user, parsed from `user_data`. `user_info` is
-/// intentionally not split out — it stays inside `user_data_raw`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthenticatedUser {
     pub id: String,
-    /// The exact JSON string the client signed — echoed verbatim in `signin_success`.
     pub user_data_raw: String,
     pub watchlist: Vec<String>,
 }
@@ -21,21 +15,16 @@ pub enum UserDataError {
     MissingId,
 }
 
-/// Did this connection bring the user online (offline -> online)?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserJoinOutcome {
     pub first_for_user: bool,
 }
 
-/// Did this connection take the user offline (online -> offline)?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserLeaveOutcome {
     pub last_for_user: bool,
 }
 
-/// Parse the `user_data` string. Pusher requires `id` to be a NON-EMPTY STRING
-/// (pusher-js rejects a non-string id, user.ts:108). `watchlist` is optional;
-/// non-string entries are ignored. The 100-entry cap is applied at signin time.
 pub fn parse_user_data(raw: &str) -> Result<AuthenticatedUser, UserDataError> {
     let v: Value = serde_json::from_str(raw).map_err(|_| UserDataError::NotJson)?;
     let id = match v.get("id") {

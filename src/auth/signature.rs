@@ -1,7 +1,3 @@
-//! HMAC-SHA256 / MD5 primitives and constant-time comparison for Pusher auth.
-//! Known-answer tests below are computed directly from the documented signing
-//! strings, e.g. a private-channel token signs `"<socket_id>:<channel>"`.
-
 use hmac::{Hmac, KeyInit, Mac};
 use md5::{Digest, Md5};
 use sha2::Sha256;
@@ -9,7 +5,6 @@ use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Lowercase-hex HMAC-SHA256 of `msg` keyed by `secret`.
 pub fn hmac_sha256_hex(secret: &str, msg: &str) -> String {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
@@ -17,14 +12,12 @@ pub fn hmac_sha256_hex(secret: &str, msg: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Lowercase-hex MD5 (used for the `body_md5` field of the REST signature in SP2b).
 pub fn md5_hex(data: &[u8]) -> String {
     let mut h = Md5::new();
     h.update(data);
     hex::encode(h.finalize())
 }
 
-/// Length-checked constant-time string comparison for signatures.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -33,15 +26,10 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     a.ct_eq(b).into()
 }
 
-/// User-authentication signature for `pusher:signin`. Signs the exact string
-/// "<socket_id>::user::<user_data>" (pusher-http-node/lib/auth.js:5), where
-/// `user_data` is the verbatim JSON string the client sent.
 pub fn user_signature(secret: &str, socket_id: &str, user_data: &str) -> String {
     hmac_sha256_hex(secret, &format!("{socket_id}::user::{user_data}"))
 }
 
-/// Channel auth signature. Private channels sign `"<socket_id>:<channel>"`;
-/// presence channels append ":<channel_data>" (the exact JSON string the client sent).
 pub fn channel_signature(
     secret: &str,
     socket_id: &str,

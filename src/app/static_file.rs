@@ -12,11 +12,6 @@ impl StaticFileAppManager {
     pub fn from_json(raw: &str) -> anyhow::Result<Self> {
         let parsed: Vec<App> = serde_json::from_str(raw)?;
         let mut apps: Vec<Arc<App>> = Vec::with_capacity(parsed.len());
-        // Static-file-only: the WS establish path resolves apps by key via a
-        // linear scan, so a duplicate key would silently attach clients to
-        // whichever entry loaded first (wrong secret, capacity, webhooks).
-        // The SQL/Mongo backends carry UNIQUE/PRIMARY KEY on these columns, so
-        // this check has no equivalent there.
         let mut seen_ids: HashSet<String> = HashSet::with_capacity(parsed.len());
         let mut seen_keys: HashSet<String> = HashSet::with_capacity(parsed.len());
         for mut app in parsed {
@@ -39,8 +34,6 @@ impl StaticFileAppManager {
             .with_context(|| format!("PYLON_APPS_PATH: invalid apps file '{path}'"))
     }
 
-    /// Resolve by predicate, distinguishing a found-but-disabled app (`Disabled`,
-    /// REST 403) from no match at all (`NotFound`, REST 401).
     fn resolve<F: Fn(&App) -> bool>(&self, pred: F) -> AppLookup {
         match self.apps.iter().find(|a| pred(a)) {
             Some(a) if a.enabled => AppLookup::Found(a.clone()),
@@ -60,14 +53,10 @@ impl AppManager for StaticFileAppManager {
     }
 
     fn by_key_cached(&self, key: &str) -> Option<Result<AppLookup, AppLookupError>> {
-        // The whole app set is in memory; resolving never does I/O, so the static
-        // path always answers synchronously and never offloads.
         Some(Ok(self.resolve(|a| a.key == key)))
     }
 
     fn known_app_ids(&self) -> Option<Vec<String>> {
-        // Loaded once at startup and never mutated at runtime, so the id set is
-        // both known and bounded — safe to hand back in full.
         Some(self.apps.iter().map(|a| a.id.clone()).collect())
     }
 }

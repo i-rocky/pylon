@@ -1,8 +1,3 @@
-//! Cross-node user/identity operations: the atomic signin/signout connection
-//! refcount, the cluster online check, and the per-user pub/sub publish. All
-//! return `anyhow::Result` (or are best-effort with logging); callers fall back
-//! to the node-local adapter on error.
-
 use super::client;
 use super::client::Scripts;
 use super::envelope::{Envelope, EnvelopeKind};
@@ -12,8 +7,6 @@ use fred::clients::Pool;
 use fred::interfaces::HashesInterface;
 use serde_json::Value;
 
-/// Run USER_SIGNIN. Returns the cluster `first_for_user` edge (HLEN == 1 → the user
-/// came online cluster-wide via this connection).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn signin(
     scripts: &Scripts,
@@ -42,8 +35,6 @@ pub(super) async fn signin(
     Ok(conn == 1)
 }
 
-/// Run USER_SIGNOUT. Returns the cluster `last_for_user` edge (HLEN == 0 → the
-/// user's last cluster connection just dropped).
 pub(super) async fn signout(
     scripts: &Scripts,
     pool: &Pool,
@@ -54,18 +45,17 @@ pub(super) async fn signout(
     socket_id: &SocketId,
 ) -> anyhow::Result<bool> {
     let token = member_token(node_id, socket_id.as_str());
-    let conn: i64 = scripts
+    let (_conn, won): (i64, i64) = scripts
         .user_signout
-        .evalsha_with_reload::<i64, _, _>(
+        .evalsha_with_reload::<(i64, i64), _, _>(
             pool.next(),
             vec![keys.usr(app, user_id), keys.users(app)],
             vec![token, user_id.to_string()],
         )
         .await?;
-    Ok(conn == 0)
+    Ok(won == 1)
 }
 
-/// Cluster online check: `HLEN usr > 0`.
 pub(super) async fn is_online(
     pool: &Pool,
     keys: &Keys,
@@ -115,10 +105,12 @@ pub(super) async fn reap_user(
     if won != 1 {
         return;
     }
+    let _ = dead_node;
+    // Empty origin prevents self-dedup when a node reaps its own stale binding.
     publish(
         pool,
         &keys.watch(app, user_id),
-        &dead_node,
+        "",
         app,
         user_id,
         EnvelopeKind::WatchOffline,
@@ -129,16 +121,6 @@ pub(super) async fn reap_user(
     .await;
 }
 
-/// Publish a control/notify envelope on a per-user channel. `frame` is the
-/// pre-encoded v7 frame for `UserSend`; `Null` for the other kinds. `node_id` is
-/// the publisher (self) for live paths, or the DEAD node (token prefix) from the
-/// sweeper so every live node — including the sweeper's own — acts on it.
-/// `sharded` routes the publish through SPUBLISH vs PUBLISH (the cluster-wide
-/// `PYLON_REDIS_SHARDED_PUBSUB` setting). `compat` is the cluster-wide
-/// `PYLON_CLUSTER_ENVELOPE_COMPAT` setting: with compat off a `UserSend`
-/// envelope omits the legacy `event` member (frame_b64 is the sole carrier);
-/// the `Null` control kinds keep their shape either way. Best-effort: logs +
-/// continues on any Redis error.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn publish(
     pool: &Pool,
@@ -156,10 +138,6 @@ pub(super) async fn publish(
         app: app.to_string(),
         kind,
         channel: user_id.to_string(),
-        // Additive (F16): when the envelope carries a frame (`UserSend`), emit
-        // its raw bytes as base64 alongside the legacy `event` JSON string so
-        // mixed old/new nodes relay either shape. Non-frame kinds (`Null`)
-        // omit the field.
         frame_b64: frame.as_str().map(Envelope::encode_frame_b64),
         event: frame,
         except: None,

@@ -7,14 +7,17 @@ on:
   schedule:
     - cron: "0 3 * * *"
 
+permissions:
+  contents: read
+
 jobs:
   conformance:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v5
         with:
-          node-version: "18"
+          node-version: "22"
           # The adapter lockfiles live under conformance/adapters/*, not the
           # repo root — setup-node v5's default package-manager cache would
           # find nothing there, so opt out (the npm ci steps below handle it).
@@ -26,7 +29,7 @@ jobs:
       - name: Build pylon (release)
         run: cargo build --release --locked
       - name: Run conformance suite
-        run: cd conformance && cargo run --release -- --report conformance-report.json
+        run: cd conformance && cargo run --release --locked -- --report conformance-report.json
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@v7

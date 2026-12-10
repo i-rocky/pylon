@@ -28,7 +28,7 @@ pub fn spawn_probe(
 ) -> tokio::task::JoinHandle<()> {
     let timeout = Duration::from_millis(timeout_ms);
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;

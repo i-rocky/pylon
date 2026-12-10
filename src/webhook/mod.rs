@@ -1,8 +1,3 @@
-//! Webhooks (SP5): WS-lifecycle-driven, signed, batched HTTP notifications.
-//!
-//! `WebhookEvent` (the trigger) → `WebhookHandle` (cheap-clone mpsc sender) →
-//! `WebhookDispatcher` (actor: window + sign) → `WebhookTransport`.
-
 pub mod dispatcher;
 pub mod event;
 pub mod occupancy;
@@ -18,19 +13,11 @@ use transport::WebhookTransport;
 
 pub use occupancy::{AdapterOccupancy, OccupancySource};
 
-/// Shared counters for the webhook pipeline, exposed via `/metrics`.
-/// All fields are `AtomicU64`; hold as `Arc<WebhookMetrics>` to share between
-/// the `WebhookHandle`, the dispatcher, and the metrics handler.
 pub struct WebhookMetrics {
-    /// Total events successfully enqueued via `WebhookHandle::enqueue`.
     pub enqueued: AtomicU64,
-    /// Total events dropped on a full or closed mailbox.
     pub dropped: AtomicU64,
-    /// Total webhook deliveries that resolved with a 2xx response.
     pub delivered_ok: AtomicU64,
-    /// Total webhook deliveries that exhausted all retries without success.
     pub delivered_failed: AtomicU64,
-    /// Maximum mailbox capacity (for queue-depth gauge: depth = max - remaining).
     pub max_capacity: usize,
 }
 
@@ -46,9 +33,6 @@ impl WebhookMetrics {
     }
 }
 
-/// Cheap-clone enqueue handle held in `AppState` and `ConnectionContext`. The
-/// WS path NEVER blocks on it: `enqueue` is a non-awaiting `try_send` that drops
-/// (and logs) on a full mailbox (spec §8).
 #[derive(Clone)]
 pub struct WebhookHandle {
     tx: mpsc::Sender<WebhookEvent>,
@@ -56,9 +40,6 @@ pub struct WebhookHandle {
 }
 
 impl WebhookHandle {
-    /// A handle whose dispatcher is a draining sink (no deliveries). Used by tests
-    /// and by any caller that wants webhooks disabled. Spawns a task that drains the
-    /// receiver so enqueues never error; must run inside a tokio runtime.
     pub fn null() -> Self {
         let (tx, mut rx) = mpsc::channel(1024);
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -68,19 +49,14 @@ impl WebhookHandle {
         }
     }
 
-    /// The shared metrics for this webhook pipeline.
     pub fn metrics(&self) -> Arc<WebhookMetrics> {
         self.metrics.clone()
     }
 
-    /// Current webhook mailbox depth: `max_capacity − remaining permits` (spec
-    /// §8). `Sender::capacity()` returns the remaining permits, so this is the
-    /// number of events queued but not yet drained by the dispatcher.
     pub fn queue_depth(&self) -> u64 {
         self.metrics.max_capacity.saturating_sub(self.tx.capacity()) as u64
     }
 
-    /// Non-blocking enqueue. Drops + logs on a full or closed mailbox.
     pub fn enqueue(&self, event: WebhookEvent) {
         match self.tx.try_send(event) {
             Ok(()) => {
@@ -102,29 +78,6 @@ impl WebhookHandle {
     }
 }
 
-/// Spawn the dispatcher actor and return the enqueue handle. `mailbox_capacity`
-/// sizes the bounded channel (the §8 backpressure safety valve).
-///
-/// `make_transport` is a factory handed the freshly-built `Arc<WebhookMetrics>`
-/// so the transport (e.g. `HttpTransport`) shares the SAME counters as the
-/// returned `WebhookHandle`: the handle owns `enqueued` / `dropped` /
-/// `queue_depth`, the transport owns `delivered_ok` / `delivered_failed`. A
-/// transport that doesn't count (e.g. `RecordingTransport`) simply ignores it.
-///
-/// `vacated_grace_ms` + `occupancy` enable the reconnect grace window (Task D1;
-/// extended to `member_removed` by re-audit R12b): when a grace window is
-/// configured, a surviving `channel_vacated` / `member_removed` is debounced by
-/// it and — if an occupancy source is also supplied — re-checked before firing
-/// (the cluster subscription_count for vacated, the user's presence for
-/// member_removed), suppressed if the channel re-occupied / the user re-joined
-/// within the window. Without an occupancy source the re-check is skipped and
-/// the event fires after the grace (logged as an error). With `0` both fire
-/// immediately, as before.
-///
-/// The transport factory is fallible: a build failure (e.g. `HttpTransport`'s
-/// reqwest/TLS initialization) is returned as `Err` — BEFORE the dispatcher is
-/// spawned — so startup fails cleanly with the real error instead of a panic
-/// (G9).
 pub fn spawn<F, E>(
     apps: Arc<dyn AppManager>,
     make_transport: F,

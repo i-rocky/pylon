@@ -4,14 +4,10 @@
 // `#[allow(unsafe_code)]` with a `// SAFETY:` justification. `forbid` cannot be
 // overridden by a local `allow`; every other module remains unsafe-free.
 #![deny(unsafe_code)]
-//! pylon — a Pusher-compatible real-time WebSocket server.
 
 pub mod adapter;
 pub mod app;
 pub mod channel;
-// SP11 per-core clustering: the `ClusterBridge` hosts a `RedisAdapter` on a dedicated
-// tokio runtime so the SYNC percore workers can fire fire-and-forget cluster commands
-// without ever blocking on Redis.
 pub mod cluster;
 pub mod connection;
 pub mod http;
@@ -19,8 +15,6 @@ pub mod presence;
 pub mod protocol;
 pub mod rate;
 pub mod server;
-// SP9 lean per-core transport. Self-contained RFC 6455 frame codec + the
-// readiness-driven worker event loop that drives the v7 protocol dispatch.
 pub mod transport;
 pub mod user;
 pub mod webhook;
@@ -28,8 +22,6 @@ pub mod ws;
 
 pub mod auth;
 
-/// Initialize tracing from `RUST_LOG` (defaults to `info`), in the format
-/// `PYLON_LOG_FORMAT` selects (`text` by default, or `json`).
 pub fn init_tracing() {
     use std::io::IsTerminal;
     use tracing_subscriber::EnvFilter;

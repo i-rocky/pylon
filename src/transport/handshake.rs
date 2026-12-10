@@ -19,74 +19,19 @@
 use base64::Engine as _;
 use sha1::{Digest, Sha1};
 
-/// RFC 6455 §1.3 magic GUID appended to `Sec-WebSocket-Key` before hashing.
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Number of header slots [`read_head`] parses into. A head carrying more
-/// fields than this is [`HeadResult::TooManyHeaders`].
-///
-/// This is a PARSER bound, not the memory guard. The head's total SIZE is
-/// bounded independently by `max_head_bytes` (G3, default 16384) and checked
-/// before parsing, so the slot count buys nothing on the slowloris front — it
-/// only decides how many *fields* the parser can address at once, at
-/// `size_of::<httparse::Header>()` (32 bytes on 64-bit) of stack each.
-///
-/// The previous 32 was reachable by ordinary traffic: a browser WS upgrade
-/// already sends 10–14 fields, and a CDN or reverse-proxy chain then appends
-/// `X-Forwarded-*`, `CF-*`, `Via`, `Forwarded`, tracing headers and per-request
-/// cookies on top. 128 clears any realistic chain for ~4 KiB of stack, paid on
-/// the handshake path only (once per readable event while the head is
-/// incomplete, never again once the session is open).
 pub const MAX_HEADERS: usize = 128;
 
-/// Result of reading an HTTP request head from a connection's initial bytes.
 #[derive(Debug, PartialEq)]
 pub enum HeadResult {
-    /// A WebSocket upgrade: the `Sec-WebSocket-Key` value and the request path.
     WsUpgrade { key: String, path: String },
-    /// A non-WS HTTP request (REST). `consumed` = number of head bytes parsed;
-    /// the caller hands the whole stream (including these bytes) to the HTTP
-    /// control plane.
     Rest { consumed: usize },
-    /// The head is not yet fully received (no CRLFCRLF terminator yet). Read
-    /// more.
     NeedMore,
-    /// The head carries more than [`MAX_HEADERS`] fields. Kept distinct from
-    /// [`HeadResult::Bad`] because it is ANSWERABLE: the head is well-formed,
-    /// there is simply more of it than the parser can address, so the worker
-    /// replies `431 Request Header Fields Too Large`
-    /// ([`header_fields_too_large_response`]) and closes instead of dropping
-    /// the connection with no response at all.
     TooManyHeaders,
-    /// Malformed / unsupported request.
     Bad(&'static str),
 }
 
-/// Parse the HTTP request head from `buf` (the bytes received so far), bounded
-/// by `max_head_bytes` (G3 slowloris hardening).
-///
-/// The cap bounds the HEAD — the start line + headers, i.e. everything up to
-/// the CRLFCRLF terminator — NOT the total buffer: a REST request's BODY is
-/// read into the same buffer and is legitimately large. The head is over-size
-/// iff no CRLFCRLF appears within the first `max_head_bytes` bytes, so BOTH a
-/// headerless dribble crossing the line AND a giant complete head whose
-/// terminator sits beyond the cap are [`HeadResult::Bad`] — checked before
-/// parsing, so it fires on the first read that crosses the line — and the
-/// worker closes the connection, capping the per-connection
-/// head-accumulation memory. A head whose terminator lies within the cap is
-/// honoured however many body bytes follow it. `0` disables the cap (no
-/// legitimate head comes close; the default 16384 is generous).
-///
-/// A WS upgrade is: method `GET`, an `Upgrade: websocket` header
-/// (case-insensitive), a `Connection: Upgrade` header (case-insensitive, may be
-/// a comma list), a `Sec-WebSocket-Version: 13` header, and a
-/// `Sec-WebSocket-Key` header. The path may be anything: a WS client targeting
-/// a path that is not the `/app/{key}` shape still completes the 101 here and
-/// is rejected by the worker with 4005 "Path not found" (Pusher parity). A
-/// `GET` targeting `/app/...` whose upgrade headers are missing or malformed is
-/// a bad upgrade, not a REST request. Anything else complete (any non-GET
-/// method, or a plain GET without the upgrade header set) is
-/// [`HeadResult::Rest`]. An incomplete head is [`HeadResult::NeedMore`].
 pub fn read_head(buf: &[u8], max_head_bytes: usize) -> HeadResult {
     if max_head_bytes != 0 && buf.len() > max_head_bytes {
         let head_within_cap = buf[..max_head_bytes].windows(4).any(|w| w == b"\r\n\r\n");
@@ -100,10 +45,6 @@ pub fn read_head(buf: &[u8], max_head_bytes: usize) -> HeadResult {
     let consumed = match req.parse(buf) {
         Ok(httparse::Status::Complete(n)) => n,
         Ok(httparse::Status::Partial) => return HeadResult::NeedMore,
-        // Running out of slots says nothing about the head's syntax — httparse
-        // reports it the moment field `MAX_HEADERS + 1` appears, complete head
-        // or not. Surface it separately so the caller can answer 431 rather
-        // than treat an over-long-but-valid head as garbage.
         Err(httparse::Error::TooManyHeaders) => return HeadResult::TooManyHeaders,
         Err(_) => return HeadResult::Bad("malformed http request"),
     };
@@ -111,16 +52,10 @@ pub fn read_head(buf: &[u8], max_head_bytes: usize) -> HeadResult {
     let method = req.method.unwrap_or("");
     let path = req.path.unwrap_or("");
 
-    // Only `GET` can be a WebSocket upgrade (RFC 6455 §4.2.1). Everything else
-    // complete is REST and is handed off verbatim to the control plane.
     if method != "GET" {
         return HeadResult::Rest { consumed };
     }
 
-    // From here the request is a GET, so the client may be *trying* to open a
-    // WebSocket. Whether it succeeds depends only on the upgrade headers — a
-    // WS client with a wrong path (e.g. `/nope/`) still deserves the 101 + a
-    // protocol-level 4005 rejection rather than an opaque REST 404.
     let mut upgrade_ok = false;
     let mut connection_upgrade = false;
     let mut version_ok = false;
@@ -128,13 +63,10 @@ pub fn read_head(buf: &[u8], max_head_bytes: usize) -> HeadResult {
 
     for h in req.headers.iter() {
         if h.name.eq_ignore_ascii_case("upgrade") {
-            // Value may be a single token `websocket` (RFC 6455 §4.2.1).
             if header_value_eq_ignore_ascii_case(h.value, b"websocket") {
                 upgrade_ok = true;
             }
         } else if h.name.eq_ignore_ascii_case("connection") {
-            // May be a comma list, e.g. `keep-alive, Upgrade`. Look for the
-            // `upgrade` token case-insensitively.
             if connection_contains_upgrade(h.value) {
                 connection_upgrade = true;
             }
@@ -143,9 +75,6 @@ pub fn read_head(buf: &[u8], max_head_bytes: usize) -> HeadResult {
                 version_ok = true;
             }
         } else if h.name.eq_ignore_ascii_case("sec-websocket-key") {
-            // The key is base64 of a 16-byte nonce; we forward it verbatim and
-            // never reinterpret it, so any valid UTF-8 token is accepted here
-            // and validated only by being echoed through the SHA-1 accept.
             if let Ok(v) = std::str::from_utf8(h.value) {
                 let trimmed = v.trim();
                 if !trimmed.is_empty() {
@@ -160,22 +89,15 @@ pub fn read_head(buf: &[u8], max_head_bytes: usize) -> HeadResult {
             key,
             path: path.to_owned(),
         },
-        // A GET targeting `/app/...` with broken upgrade headers is a bad
-        // upgrade (the client clearly wanted a WebSocket), not a REST request.
         _ if path.starts_with("/app/") => HeadResult::Bad("invalid websocket upgrade"),
-        // A plain GET (no complete WS-upgrade header set) elsewhere is REST.
         _ => HeadResult::Rest { consumed },
     }
 }
 
-/// Compare a raw header value to an expected token, ignoring ASCII case and
-/// surrounding whitespace.
 fn header_value_eq_ignore_ascii_case(value: &[u8], expected: &[u8]) -> bool {
     trim_ascii(value).eq_ignore_ascii_case(expected)
 }
 
-/// Does a `Connection` header value contain the `upgrade` token (comma list,
-/// case-insensitive)?
 fn connection_contains_upgrade(value: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(value) else {
         return false;
@@ -184,8 +106,6 @@ fn connection_contains_upgrade(value: &[u8]) -> bool {
         .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
 }
 
-/// Trim leading/trailing ASCII whitespace from a byte slice. (`[u8]::trim_ascii`
-/// is stable but kept explicit here to avoid edition-feature surprises.)
 fn trim_ascii(mut v: &[u8]) -> &[u8] {
     while let [first, rest @ ..] = v {
         if first.is_ascii_whitespace() {
@@ -204,10 +124,6 @@ fn trim_ascii(mut v: &[u8]) -> &[u8] {
     v
 }
 
-/// The RFC 6455 server handshake response (HTTP 101) for a given
-/// `Sec-WebSocket-Key`.
-///
-/// `Sec-WebSocket-Accept = base64( sha1( key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11" ) )`.
 pub fn accept_response(ws_key: &str) -> Vec<u8> {
     let mut hasher = Sha1::new();
     hasher.update(ws_key.as_bytes());
@@ -225,23 +141,6 @@ pub fn accept_response(ws_key: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The RFC 6585 §5 `431 Request Header Fields Too Large` response for a head
-/// that overran [`MAX_HEADERS`].
-///
-/// Built here, in bytes, rather than by the axum plane: the REST handoff works
-/// by REPLAYING the consumed head to the control plane, and a head we could not
-/// finish parsing has nothing to replay — the answer has to come from the
-/// worker or not at all. The body is the same Pusher error shape
-/// (`{"error":...,"status":...}`) every other REST error renders (R10), so an
-/// official SDK parses this exactly as it parses a 413 or a 404. `Connection:
-/// close` states what the worker then does: the head is unusable, so there is
-/// no framing left to keep the socket on.
-///
-/// The same response answers an oversized WS upgrade: at the point the parse
-/// gives up there is no way to tell a WS handshake from a REST call, and an
-/// HTTP error is what a WS client's opening handshake is specified to accept in
-/// place of the 101 (RFC 6455 §4.1) — far better than the bare FIN it used to
-/// get.
 pub fn header_fields_too_large_response() -> Vec<u8> {
     let body = crate::http::error::error_body("Request header fields too large", 431);
     format!(
