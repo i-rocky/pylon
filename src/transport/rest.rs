@@ -474,7 +474,7 @@ mod tests {
     /// client/server pairs driven by hand) but stays fully in memory — no
     /// sockets, so record boundaries are exactly what the test writes.
     pub(super) fn tls_pair() -> (TlsConn, ClientConnection) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::transport::tls::install_crypto_provider();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("rcgen: generate self-signed cert");
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());

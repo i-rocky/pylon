@@ -872,7 +872,7 @@ pub(crate) mod tls_test_support {
         Arc<rustls::ServerConfig>,
         rustls::pki_types::CertificateDer<'static>,
     ) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::transport::tls::install_crypto_provider();
         let mut sans: Vec<String> = Vec::with_capacity(SAN_COUNT + 1);
         sans.push("localhost".to_string());
         sans.extend((0..SAN_COUNT).map(|i| format!("san-{i:04}-abcdefghijklmnopqrst")));
