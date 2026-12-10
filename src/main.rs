@@ -117,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "dhat-heap")]
     let _dhat = dhat::Profiler::new_heap();
     pylon::init_tracing();
+    pylon::transport::tls::install_crypto_provider();
     let config = ServerConfig::from_env();
     tracing::info!(
         predrain_ms = config.shutdown_predrain_ms,

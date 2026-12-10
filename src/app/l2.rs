@@ -28,6 +28,7 @@ impl RedisAppCache {
         pool_size: usize,
         ttl_secs: u64,
     ) -> anyhow::Result<Self> {
+        crate::transport::tls::install_crypto_provider();
         let config = Config::from_url(url)?;
         let policy = ReconnectPolicy::new_exponential(0, 100, 30_000, 2);
         let conn_cfg = ConnectionConfig {
