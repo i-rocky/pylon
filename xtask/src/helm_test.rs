@@ -332,7 +332,7 @@ fn check_tag_forms(root: &Path, ci: &TempValues) -> Result<(), String> {
     let tag_default = helm_ok(root, &["template", "pylon", CHART_PATH, "-f", &ci.rel])?;
     assert_contains(
         &tag_default,
-        "image: \"ghcr.io/i-rocky/pylon:0.5.2\"",
+        "image: \"ghcr.io/i-rocky/pylon:0.6.0\"",
         "unset image.tag did not fall through to Chart.AppVersion",
     )?;
 

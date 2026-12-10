@@ -6,6 +6,8 @@ pre-1.0 and versions track `Cargo.toml`.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
 ### Security
 - **Empty `PYLON_ADMIN_TOKEN=` no longer grants unauthenticated access to `/admin/apps/{app_id}/invalidate`.** Empty values for `PYLON_ADMIN_TOKEN`, `PYLON_APP_DSN`, and `PYLON_APP_CACHE_REDIS_URL` are now treated as unset, and constant-time token comparison rejects empty expected tokens as defense-in-depth. Admin authentication also runs before body-limit rejections and uses RFC-7235 case-insensitive `Bearer` parsing.
 - **Closed REST app-ID enumeration oracle and HTTP Parameter Pollution.** `auth::rest::verify` now checks `auth_key` (constant-time) before `auth_version` so unauthenticated callers cannot distinguish valid `app_id`s from nonexistent ones. All REST endpoints now reject duplicate identical query keys with `400 Bad Request`.
